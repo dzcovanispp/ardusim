@@ -306,6 +306,19 @@ export class AvrSimulator {
     this.syncExternalInputs();
   }
 
+  /** Fast path for pushbutton/keypad state changes without re-binding smart peripherals. */
+  setInputs(pressedButtons: Set<string>, pressedKeypadKeys: Set<string>): void {
+    this.pressedButtons = new Set(pressedButtons);
+    this.pressedKeypadKeys = new Set(pressedKeypadKeys);
+    if (this.parts.length === 0) return;
+    this.netlist = buildNetlist(this.parts, this.wires, this.manifests, {
+      pressedButtons: this.pressedButtons,
+      pressedKeypadKeys: this.pressedKeypadKeys,
+      energizedRelays: this.energizedRelays,
+    });
+    this.syncExternalInputs();
+  }
+
   sendBluetoothMessage(partId: string, text: string): void {
     const entry = this.attached.btDevices.get(partId);
     if (entry) {
@@ -348,6 +361,16 @@ export class AvrSimulator {
 
   updateSharedNetlist(netlist: NetlistResult): void {
     this.netlist = netlist;
+  }
+
+  updateSharedInputs(
+    netlist: NetlistResult,
+    pressedButtons: Set<string>,
+    pressedKeypadKeys: Set<string>
+  ): void {
+    this.netlist = netlist;
+    this.pressedButtons = pressedButtons;
+    this.pressedKeypadKeys = pressedKeypadKeys;
   }
 
   private findConnectedMcuPin(
@@ -1087,6 +1110,23 @@ export class MultiMcuSimulator {
         syncAll
       );
     }
+    this.syncSharedInputs();
+  }
+
+  /** Fast path for pushbutton/keypad state changes across shared boards without re-binding peripherals. */
+  setInputs(pressedButtons: Set<string>, pressedKeypadKeys: Set<string>): void {
+    this.pressedButtons = new Set(pressedButtons);
+    this.pressedKeypadKeys = new Set(pressedKeypadKeys);
+    if (this.parts.length === 0) return;
+    this.netlist = buildNetlist(this.parts, this.wires, this.manifests, {
+      pressedButtons: this.pressedButtons,
+      pressedKeypadKeys: this.pressedKeypadKeys,
+      energizedRelays: this.energizedRelays,
+    });
+    for (const sim of this.sims.values()) {
+      sim.updateSharedInputs(this.netlist, this.pressedButtons, this.pressedKeypadKeys);
+    }
+    this.rebuildUartRoutes();
     this.syncSharedInputs();
   }
 

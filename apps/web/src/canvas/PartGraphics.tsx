@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useRef } from 'react';
 import {
   CapacitanceUnit,
   DiodeModel,
@@ -56,7 +56,7 @@ function buildOledPixelPath(buffer: number[]): string {
   return parts.join('');
 }
 
-export const PartGraphics: React.FC<PartGraphicsProps> = ({
+const PartGraphicsInner: React.FC<PartGraphicsProps> = ({
   part,
   manifest,
   snapshot,
@@ -105,10 +105,30 @@ export const PartGraphics: React.FC<PartGraphicsProps> = ({
 
   const oledState = part.type === 'oled-ssd1306' ? snapshot?.oledDisplays?.[part.id] : undefined;
   const oledRunning = Boolean(snapshot?.running);
-  const oledPath = useMemo(() => {
-    if (!oledState || !oledState.displayOn || !oledRunning) return '';
-    return buildOledPixelPath(oledState.buffer);
-  }, [oledState?.revision, oledState?.buffer, oledState?.displayOn, oledRunning]);
+  const oledCacheRef = useRef<{ rev: number | undefined; buf: number[] | null; path: string }>({
+    rev: undefined,
+    buf: null,
+    path: '',
+  });
+  let oledPath = '';
+  if (part.type === 'oled-ssd1306') {
+    if (!oledState || !oledState.displayOn || !oledRunning) {
+      oledCacheRef.current = { rev: undefined, buf: null, path: '' };
+    } else {
+      const sameRev =
+        oledState.revision !== undefined
+          ? oledCacheRef.current.rev === oledState.revision
+          : oledCacheRef.current.buf === oledState.buffer;
+      if (!sameRev) {
+        oledCacheRef.current = {
+          rev: oledState.revision,
+          buf: oledState.buffer,
+          path: buildOledPixelPath(oledState.buffer),
+        };
+      }
+      oledPath = oledCacheRef.current.path;
+    }
+  }
 
   // --- MCU BOARDS ---
   if (part.type === 'arduino-uno') {
@@ -1424,3 +1444,236 @@ export const PartGraphics: React.FC<PartGraphicsProps> = ({
 
   return <rect x={0} y={0} width={manifest.width} height={manifest.height} fill="#64748B" rx={4} />;
 };
+
+const SEVEN_SEG_KEYS = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'dp'] as const;
+
+function arePartGraphicsPropsEqual(prev: PartGraphicsProps, next: PartGraphicsProps): boolean {
+  if (
+    prev.part !== next.part ||
+    prev.manifest !== next.manifest ||
+    prev.selected !== next.selected ||
+    prev.pressed !== next.pressed ||
+    prev.boardBadge !== next.boardBadge ||
+    prev.isActiveMcu !== next.isActiveMcu
+  ) {
+    return false;
+  }
+
+  const type = next.part.type;
+  const id = next.part.id;
+
+  if (type === 'keypad-4x4' && prev.pressedKeypadKeys !== next.pressedKeypadKeys) {
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const token = `${id}:${r}:${c}`;
+        if (Boolean(prev.pressedKeypadKeys?.has(token)) !== Boolean(next.pressedKeypadKeys?.has(token))) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (prev.snapshot === next.snapshot) return true;
+
+  const pSnap = prev.snapshot;
+  const nSnap = next.snapshot;
+  const pRun = Boolean(pSnap?.running);
+  const nRun = Boolean(nSnap?.running);
+
+  switch (type) {
+    // Purely static wrt simulation snapshot (visuals depend only on part.props / pressed / selected)
+    case 'breadboard-half':
+    case 'resistor':
+    case 'hc-sr04':
+    case 'dht22':
+    case 'pir':
+    case 'ldr':
+    case 'lm35':
+    case 'mq2':
+    case 'potentiometer':
+    case 'pushbutton':
+    case 'keypad-4x4':
+    case 'mpu6050':
+    case 'rfid-rc522':
+    case 'battery-18650':
+    case 'battery-lipo-3s':
+      return true;
+
+    // Power LED / running indicator only
+    case 'ir-obstacle':
+    case 'soil-moisture':
+    case 'water-level':
+    case 'rain-sensor':
+    case 'gps-neo6m':
+      return pRun === nRun;
+
+    case 'arduino-uno':
+    case 'arduino-nano':
+    case 'arduino-mega': {
+      const pLed = pSnap?.onboardLeds ? Boolean(pSnap.onboardLeds[id]) : Boolean(pSnap?.onboardLed);
+      const nLed = nSnap?.onboardLeds ? Boolean(nSnap.onboardLeds[id]) : Boolean(nSnap?.onboardLed);
+      return pRun === nRun && pLed === nLed;
+    }
+
+    case 'capacitor': {
+      const pV = pRun ? pSnap?.capacitorVoltages?.[id] : undefined;
+      const nV = nRun ? nSnap?.capacitorVoltages?.[id] : undefined;
+      if (pRun !== nRun) return false;
+      if (pV === undefined || nV === undefined) return pV === nV;
+      return pV.toFixed(2) === nV.toFixed(2);
+    }
+
+    case 'diode':
+      return Boolean(pSnap?.diodeConducting?.[id]) === Boolean(nSnap?.diodeConducting?.[id]);
+
+    case 'lcd-1602-i2c': {
+      if (pRun !== nRun) return false;
+      const pL = pSnap?.lcdDisplays?.[id];
+      const nL = nSnap?.lcdDisplays?.[id];
+      return (
+        Boolean(pL?.backlight) === Boolean(nL?.backlight) &&
+        pL?.rows[0] === nL?.rows[0] &&
+        pL?.rows[1] === nL?.rows[1]
+      );
+    }
+
+    case 'oled-ssd1306': {
+      if (pRun !== nRun) return false;
+      const pO = pSnap?.oledDisplays?.[id];
+      const nO = nSnap?.oledDisplays?.[id];
+      return (
+        Boolean(pO?.displayOn) === Boolean(nO?.displayOn) &&
+        Boolean(pO?.inverted) === Boolean(nO?.inverted) &&
+        pO?.revision === nO?.revision
+      );
+    }
+
+    case 'seven-seg': {
+      if (pRun !== nRun) return false;
+      const pS = pRun ? pSnap?.sevenSegStates?.[id] : undefined;
+      const nS = nRun ? nSnap?.sevenSegStates?.[id] : undefined;
+      for (const k of SEVEN_SEG_KEYS) {
+        if (((pS?.[k] ?? 0) > 0.1) !== ((nS?.[k] ?? 0) > 0.1)) return false;
+      }
+      return true;
+    }
+
+    case 'led': {
+      if (pRun !== nRun) return false;
+      const pL = pRun ? pSnap?.ledStates?.[id] : undefined;
+      const nL = nRun ? nSnap?.ledStates?.[id] : undefined;
+      const pB = pL?.brightness ?? 0;
+      const nB = nL?.brightness ?? 0;
+      return Math.abs(pB - nB) < 0.005 && Boolean(pL?.overcurrent) === Boolean(nL?.overcurrent);
+    }
+
+    case 'rgb-led': {
+      if (pRun !== nRun) return false;
+      const pC = pRun ? pSnap?.rgbLedStates?.[id] : undefined;
+      const nC = nRun ? nSnap?.rgbLedStates?.[id] : undefined;
+      return (
+        Math.round((pC?.r ?? 0) * 255) === Math.round((nC?.r ?? 0) * 255) &&
+        Math.round((pC?.g ?? 0) * 255) === Math.round((nC?.g ?? 0) * 255) &&
+        Math.round((pC?.b ?? 0) * 255) === Math.round((nC?.b ?? 0) * 255)
+      );
+    }
+
+    case 'buzzer':
+      return (pRun ? (pSnap?.buzzerHz?.[id] ?? 0) : 0) === (nRun ? (nSnap?.buzzerHz?.[id] ?? 0) : 0);
+
+    case 'relay':
+      return Boolean(pRun && pSnap?.relayEnergized?.[id]) === Boolean(nRun && nSnap?.relayEnergized?.[id]);
+
+    case 'servo':
+      return (pRun ? (pSnap?.servoAngles?.[id] ?? 90) : 90) === (nRun ? (nSnap?.servoAngles?.[id] ?? 90) : 90);
+
+    case 'servo-360': {
+      if (pRun !== nRun) return false;
+      const pS = pRun ? pSnap?.servo360States?.[id] : undefined;
+      const nS = nRun ? nSnap?.servo360States?.[id] : undefined;
+      return pS?.angleDeg === nS?.angleDeg && pS?.rpm === nS?.rpm && pS?.direction === nS?.direction;
+    }
+
+    case 'dc-motor': {
+      if (pRun !== nRun) return false;
+      const pM = pRun ? pSnap?.motorStates?.[id] : undefined;
+      const nM = nRun ? nSnap?.motorStates?.[id] : undefined;
+      const pRpm = pM?.rpm ?? 0;
+      const nRpm = nM?.rpm ?? 0;
+      if (pRpm !== nRpm || (pM?.voltage ?? 0).toFixed(1) !== (nM?.voltage ?? 0).toFixed(1)) {
+        return false;
+      }
+      return nRpm === 0 ? true : (pSnap?.timeMs ?? 0) === (nSnap?.timeMs ?? 0);
+    }
+
+    case 'ds3231-rtc':
+      return (pRun ? pSnap?.rtcTimes?.[id] : undefined) === (nRun ? nSnap?.rtcTimes?.[id] : undefined);
+
+    case 'max7219': {
+      if (pRun !== nRun) return false;
+      const pM = pRun ? pSnap?.max7219Displays?.[id] : undefined;
+      const nM = nRun ? nSnap?.max7219Displays?.[id] : undefined;
+      const pAct = Boolean(pM?.active);
+      const nAct = Boolean(nM?.active);
+      if (pAct !== nAct) return false;
+      if (!nAct) return true;
+      for (let i = 0; i < 8; i++) {
+        if ((pM?.rows[i] ?? 0) !== (nM?.rows[i] ?? 0)) return false;
+      }
+      return true;
+    }
+
+    case 'neopixel-strip': {
+      if (pRun !== nRun) return false;
+      const pP = pRun ? pSnap?.neoPixelStrips?.[id] : undefined;
+      const nP = nRun ? nSnap?.neoPixelStrips?.[id] : undefined;
+      if (!pP && !nP) return true;
+      for (let i = 0; i < 8; i++) {
+        const a = pP?.[i];
+        const b = nP?.[i];
+        if ((a?.[0] ?? 0) !== (b?.[0] ?? 0) || (a?.[1] ?? 0) !== (b?.[1] ?? 0) || (a?.[2] ?? 0) !== (b?.[2] ?? 0)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case 'stepper': {
+      if (pRun !== nRun) return false;
+      const pSt = pRun ? pSnap?.stepperStates?.[id] : undefined;
+      const nSt = nRun ? nSnap?.stepperStates?.[id] : undefined;
+      return pSt?.angleDeg === nSt?.angleDeg && pSt?.steps === nSt?.steps;
+    }
+
+    case 'hc-05':
+      return pRun === nRun && Boolean(pSnap?.bluetoothLogs?.[id]) === Boolean(nSnap?.bluetoothLogs?.[id]);
+
+    case 'l298n': {
+      if (pRun !== nRun) return false;
+      const pD = pRun ? pSnap?.l298nStates?.[id] : undefined;
+      const nD = nRun ? nSnap?.l298nStates?.[id] : undefined;
+      return (
+        Boolean(pD?.powered) === Boolean(nD?.powered) &&
+        pD?.outA.toFixed(1) === nD?.outA.toFixed(1) &&
+        pD?.outB.toFixed(1) === nD?.outB.toFixed(1)
+      );
+    }
+
+    case 'buck-lm2596':
+    case 'boost-mt3608': {
+      if (pRun !== nRun) return false;
+      const pC = pRun ? pSnap?.converterStates?.[id] : undefined;
+      const nC = nRun ? nSnap?.converterStates?.[id] : undefined;
+      return (
+        Boolean(pC?.active) === Boolean(nC?.active) &&
+        pC?.vin.toFixed(1) === nC?.vin.toFixed(1) &&
+        pC?.vout.toFixed(1) === nC?.vout.toFixed(1)
+      );
+    }
+
+    default:
+      return false;
+  }
+}
+
+export const PartGraphics = React.memo(PartGraphicsInner, arePartGraphicsPropsEqual);

@@ -27,6 +27,11 @@ export type WorkerInMessage =
       pressedButtons: string[];
       pressedKeypadKeys: string[];
     }
+  | {
+      type: 'setInputs';
+      pressedButtons: string[];
+      pressedKeypadKeys: string[];
+    }
   | { type: 'serialInput'; mcuPartId: string; text: string }
   | { type: 'btInput'; partId: string; text: string }
   | { type: 'btClear'; partId: string }
@@ -39,14 +44,14 @@ export type WorkerOutMessage =
 
 let singleSim: AvrSimulator | null = null;
 let multiSim: MultiMcuSimulator | null = null;
-let timerId: ReturnType<typeof setInterval> | null = null;
+let timerId: ReturnType<typeof setTimeout> | null = null;
 let lastWallTime = 0;
 let activeSessionId = 0;
 const serialChunks = new Map<string, string>();
 
 function stopLoop(): void {
   if (timerId !== null) {
-    clearInterval(timerId);
+    clearTimeout(timerId);
     timerId = null;
   }
   if (singleSim) {
@@ -80,6 +85,14 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
         new Set(msg.pressedKeypadKeys)
       );
     }
+    return;
+  }
+
+  if (msg.type === 'setInputs') {
+    (multiSim ?? singleSim)?.setInputs(
+      new Set(msg.pressedButtons),
+      new Set(msg.pressedKeypadKeys)
+    );
     return;
   }
 
@@ -139,15 +152,17 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
       }
 
       lastWallTime = performance.now();
+      let maxDtMs = 45;
 
-      timerId = setInterval(() => {
+      const tick = () => {
+        timerId = null;
         if (activeSessionId !== mySessionId) return;
         const active = multiSim ?? singleSim;
         if (!active) return;
         try {
-          const now = performance.now();
-          const dtMs = Math.min(45, Math.max(8, now - lastWallTime));
-          lastWallTime = now;
+          const tickStart = performance.now();
+          const dtMs = Math.min(maxDtMs, Math.max(8, tickStart - lastWallTime));
+          lastWallTime = tickStart;
 
           const cycles = Math.round((dtMs / 1000) * UNO_CLOCK_HZ);
           const snapshot = active.stepCycles(cycles);
@@ -164,12 +179,22 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
           }
           serialChunks.clear();
           self.postMessage({ type: 'snapshot', sessionId: mySessionId, snapshot } satisfies WorkerOutMessage);
+
+          const elapsedWall = performance.now() - tickStart;
+          // Soften simulation slice on slow mobile CPUs so worker inbox stays responsive
+          maxDtMs = elapsedWall > 22 ? Math.max(16, Math.round(maxDtMs * 0.85)) : Math.min(45, maxDtMs + 2);
+          if (activeSessionId === mySessionId) {
+            const nextDelay = Math.max(4, Math.round(33 - elapsedWall));
+            timerId = setTimeout(tick, nextDelay);
+          }
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Simulation step failed';
           self.postMessage({ type: 'error', sessionId: mySessionId, message } satisfies WorkerOutMessage);
           stopLoop();
         }
-      }, 33);
+      };
+
+      timerId = setTimeout(tick, 0);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to start AVR simulation';
       self.postMessage({ type: 'error', sessionId: mySessionId, message } satisfies WorkerOutMessage);

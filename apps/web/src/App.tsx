@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BoardId,
   CircuitDiagram,
@@ -26,6 +26,7 @@ import { PartInspector } from './panels/PartInspector';
 import { PartPickerSheet } from './panels/PartPickerSheet';
 import { ProjectMenu } from './panels/ProjectMenu';
 import { SerialMonitor } from './panels/SerialMonitor';
+import { simSnapshotStore, useSimClockMs } from './sim/simSnapshotStore';
 import {
   deleteProjectFromDb,
   getCachedHex,
@@ -39,6 +40,16 @@ import { exportWiringImage } from './utils/exportWiring';
 import type { WorkerInMessage, WorkerOutMessage } from './workers/sim.worker';
 
 const COMPILER_BASE = ((import.meta.env.VITE_COMPILER_URL as string | undefined) || '').trim().replace(/\/+$/, '');
+const MIN_INPUT_HOLD_MS = 80;
+
+const SimClock: React.FC = React.memo(() => {
+  const timeMs = useSimClockMs();
+  return (
+    <span className="status-time">
+      {timeMs !== null ? `${(timeMs / 1000).toFixed(2)}s` : '0.00s'}
+    </span>
+  );
+});
 
 interface CircuitHistoryState {
   board: BoardId;
@@ -355,7 +366,6 @@ export const App: React.FC = () => {
     message: string;
     logs: string;
   } | null>(null);
-  const [snapshot, setSnapshot] = useState<SimSnapshot | null>(null);
   const [serialOutputs, setSerialOutputs] = useState<Record<string, string>>({});
   const [pressedButtons, setPressedButtons] = useState<Set<string>>(new Set());
   const [pressedKeypadKeys, setPressedKeypadKeys] = useState<Set<string>>(new Set());
@@ -380,6 +390,18 @@ export const App: React.FC = () => {
   const workspaceRef = useRef<HTMLElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const pasteStepRef = useRef(0);
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const buzzerAudioEnabledRef = useRef(buzzerAudioEnabled);
+  buzzerAudioEnabledRef.current = buzzerAudioEnabled;
+  const pressedButtonsRef = useRef<Set<string>>(pressedButtons);
+  pressedButtonsRef.current = pressedButtons;
+  const pressedKeypadKeysRef = useRef<Set<string>>(pressedKeypadKeys);
+  pressedKeypadKeysRef.current = pressedKeypadKeys;
+  const buttonPressTimesRef = useRef<Map<string, number>>(new Map());
+  const buttonReleaseTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const keypadPressTimesRef = useRef<Map<string, number>>(new Map());
+  const keypadReleaseTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const latestDraftRef = useRef({ diagram, overrideHex, hasManualLayout });
   latestDraftRef.current = { diagram, overrideHex, hasManualLayout };
   const t = MESSAGES[lang];
@@ -551,11 +573,11 @@ export const App: React.FC = () => {
     listSavedProjects().then(setSavedProjects);
   }, []);
 
-  // Optional Web Audio buzzer playback (muted until user toggles on)
-  useEffect(() => {
+  // Optional Web Audio buzzer playback driven imperatively from worker snapshots (no root re-renders)
+  const updateBuzzerAudio = useCallback((snap: SimSnapshot | null) => {
     const activeHz =
-      running && buzzerAudioEnabled && snapshot
-        ? Math.max(0, ...Object.values(snapshot.buzzerHz ?? {}))
+      runningRef.current && buzzerAudioEnabledRef.current && snap
+        ? Math.max(0, ...Object.values(snap.buzzerHz ?? {}))
         : 0;
 
     if (activeHz >= 40 && activeHz <= 12000) {
@@ -579,14 +601,40 @@ export const App: React.FC = () => {
     } else if (audioRef.current) {
       audioRef.current.gain.gain.setValueAtTime(0, audioRef.current.ctx.currentTime);
     }
-  }, [running, buzzerAudioEnabled, snapshot]);
+  }, []);
+
+  useEffect(() => {
+    updateBuzzerAudio(simSnapshotStore.getLatestSnapshot());
+  }, [running, buzzerAudioEnabled, updateBuzzerAudio]);
+
+  const clearInputHoldTimers = useCallback((resetState = false) => {
+    for (const timer of buttonReleaseTimersRef.current.values()) clearTimeout(timer);
+    buttonReleaseTimersRef.current.clear();
+    buttonPressTimesRef.current.clear();
+    for (const timer of keypadReleaseTimersRef.current.values()) clearTimeout(timer);
+    keypadReleaseTimersRef.current.clear();
+    keypadPressTimesRef.current.clear();
+    if (resetState) {
+      if (pressedButtonsRef.current.size > 0) {
+        const empty = new Set<string>();
+        pressedButtonsRef.current = empty;
+        setPressedButtons(empty);
+      }
+      if (pressedKeypadKeysRef.current.size > 0) {
+        const empty = new Set<string>();
+        pressedKeypadKeysRef.current = empty;
+        setPressedKeypadKeys(empty);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     return () => {
+      clearInputHoldTimers(false);
       audioRef.current?.ctx.close().catch(() => {});
       audioRef.current = null;
     };
-  }, []);
+  }, [clearInputHoldTimers]);
 
   // Create Web Worker once and clean up on unmount
   useEffect(() => {
@@ -597,7 +645,8 @@ export const App: React.FC = () => {
       const msg = e.data;
       if (msg.sessionId !== runSessionIdRef.current) return;
       if (msg.type === 'snapshot') {
-        setSnapshot(msg.snapshot);
+        simSnapshotStore.push(msg.snapshot);
+        updateBuzzerAudio(msg.snapshot);
       } else if (msg.type === 'serial') {
         setSerialOutputs((prev) => ({
           ...prev,
@@ -605,35 +654,38 @@ export const App: React.FC = () => {
         }));
       } else if (msg.type === 'error') {
         setRunning(false);
-        setSnapshot(null);
+        simSnapshotStore.clear();
+        updateBuzzerAudio(null);
         setStatusText(msg.message);
       }
     };
     worker.onerror = (err) => {
       runSessionIdRef.current++;
       setRunning(false);
-      setSnapshot(null);
+      simSnapshotStore.clear();
+      updateBuzzerAudio(null);
       setStatusText(err.message || 'Simulation worker crashed');
     };
     workerRef.current = worker;
     return () => {
+      simSnapshotStore.clear();
       worker.terminate();
       workerRef.current = null;
     };
-  }, []);
+  }, [updateBuzzerAudio]);
 
-  // Push live circuit/input updates to running worker
+  // Push structural circuit updates to running worker (button/keypad presses use the fast setInputs path)
   useEffect(() => {
     if (!running || !workerRef.current) return;
     const msg: WorkerInMessage = {
       type: 'updateCircuit',
       parts: diagram.parts,
       wires: diagram.wires,
-      pressedButtons: Array.from(pressedButtons),
-      pressedKeypadKeys: Array.from(pressedKeypadKeys),
+      pressedButtons: Array.from(pressedButtonsRef.current),
+      pressedKeypadKeys: Array.from(pressedKeypadKeysRef.current),
     };
     workerRef.current.postMessage(msg);
-  }, [running, diagram.parts, diagram.wires, pressedButtons, pressedKeypadKeys]);
+  }, [running, diagram.parts, diagram.wires]);
 
   const commitHistory = useCallback(
     (prevBoard: BoardId, prevParts: PartInstance[], prevWires: Wire[], prevManual = hasManualLayout) => {
@@ -680,13 +732,18 @@ export const App: React.FC = () => {
   const handleStop = useCallback(() => {
     cancelPendingCompile();
     runSessionIdRef.current++;
+    clearInputHoldTimers(true);
     workerRef.current?.postMessage({ type: 'stop' } satisfies WorkerInMessage);
     setRunning(false);
-    setSnapshot(null);
+    simSnapshotStore.clear();
+    updateBuzzerAudio(null);
     setStatusText('');
-  }, [cancelPendingCompile]);
+  }, [cancelPendingCompile, clearInputHoldTimers, updateBuzzerAudio]);
 
-  const mcuParts = diagram.parts.filter((p) => isMcuBoardType(p.type));
+  const mcuParts = useMemo(
+    () => diagram.parts.filter((p) => isMcuBoardType(p.type)),
+    [diagram.parts]
+  );
   const primaryMcu = mcuParts[0] ?? null;
   const activeMcu = mcuParts.find((p) => p.id === activeMcuId) ?? primaryMcu;
   const activeBoardId: BoardId =
@@ -801,6 +858,7 @@ export const App: React.FC = () => {
   const startWithMcus = useCallback(
     (mcus: MultiMcuBoardSpec[], statusLabel: string) => {
       const sessionId = ++runSessionIdRef.current;
+      simSnapshotStore.clear();
       setCompileError(null);
       setSerialOutputs({});
       setRunning(true);
@@ -811,11 +869,11 @@ export const App: React.FC = () => {
         mcus,
         parts: diagram.parts,
         wires: diagram.wires,
-        pressedButtons: Array.from(pressedButtons),
-        pressedKeypadKeys: Array.from(pressedKeypadKeys),
+        pressedButtons: Array.from(pressedButtonsRef.current),
+        pressedKeypadKeys: Array.from(pressedKeypadKeysRef.current),
       } satisfies WorkerInMessage);
     },
-    [diagram.parts, diagram.wires, pressedButtons, pressedKeypadKeys]
+    [diagram.parts, diagram.wires]
   );
 
   const handleRun = async () => {
@@ -1312,24 +1370,103 @@ export const App: React.FC = () => {
     });
   };
 
-  const handlePressButton = (partId: string, pressed: boolean) => {
-    setPressedButtons((prev) => {
-      const next = new Set(prev);
-      if (pressed) next.add(partId);
-      else next.delete(partId);
-      return next;
-    });
-  };
+  const postInputsToWorker = useCallback(() => {
+    if (!runningRef.current || !workerRef.current) return;
+    workerRef.current.postMessage({
+      type: 'setInputs',
+      pressedButtons: Array.from(pressedButtonsRef.current),
+      pressedKeypadKeys: Array.from(pressedKeypadKeysRef.current),
+    } satisfies WorkerInMessage);
+  }, []);
 
-  const handlePressKeypadKey = (partId: string, row: number, col: number, pressed: boolean) => {
-    const token = `${partId}:${row}:${col}`;
-    setPressedKeypadKeys((prev) => {
-      const next = new Set(prev);
-      if (pressed) next.add(token);
-      else next.delete(token);
-      return next;
-    });
-  };
+  const handlePressButton = useCallback(
+    (partId: string, pressed: boolean) => {
+      const pending = buttonReleaseTimersRef.current.get(partId);
+      if (pending !== undefined) {
+        clearTimeout(pending);
+        buttonReleaseTimersRef.current.delete(partId);
+      }
+
+      if (pressed) {
+        buttonPressTimesRef.current.set(partId, performance.now());
+        if (!pressedButtonsRef.current.has(partId)) {
+          const next = new Set(pressedButtonsRef.current);
+          next.add(partId);
+          pressedButtonsRef.current = next;
+          setPressedButtons(next);
+          postInputsToWorker();
+        }
+        return;
+      }
+
+      const doRelease = () => {
+        buttonReleaseTimersRef.current.delete(partId);
+        buttonPressTimesRef.current.delete(partId);
+        if (!pressedButtonsRef.current.has(partId)) return;
+        const next = new Set(pressedButtonsRef.current);
+        next.delete(partId);
+        pressedButtonsRef.current = next;
+        setPressedButtons(next);
+        postInputsToWorker();
+      };
+
+      const elapsed = performance.now() - (buttonPressTimesRef.current.get(partId) ?? 0);
+      if (runningRef.current && pressedButtonsRef.current.has(partId) && elapsed < MIN_INPUT_HOLD_MS) {
+        buttonReleaseTimersRef.current.set(
+          partId,
+          setTimeout(doRelease, Math.ceil(MIN_INPUT_HOLD_MS - elapsed))
+        );
+      } else {
+        doRelease();
+      }
+    },
+    [postInputsToWorker]
+  );
+
+  const handlePressKeypadKey = useCallback(
+    (partId: string, row: number, col: number, pressed: boolean) => {
+      const token = `${partId}:${row}:${col}`;
+      const pending = keypadReleaseTimersRef.current.get(token);
+      if (pending !== undefined) {
+        clearTimeout(pending);
+        keypadReleaseTimersRef.current.delete(token);
+      }
+
+      if (pressed) {
+        keypadPressTimesRef.current.set(token, performance.now());
+        if (!pressedKeypadKeysRef.current.has(token)) {
+          const next = new Set(pressedKeypadKeysRef.current);
+          next.add(token);
+          pressedKeypadKeysRef.current = next;
+          setPressedKeypadKeys(next);
+          postInputsToWorker();
+        }
+        return;
+      }
+
+      const doRelease = () => {
+        keypadReleaseTimersRef.current.delete(token);
+        keypadPressTimesRef.current.delete(token);
+        if (!pressedKeypadKeysRef.current.has(token)) return;
+        const next = new Set(pressedKeypadKeysRef.current);
+        next.delete(token);
+        pressedKeypadKeysRef.current = next;
+        setPressedKeypadKeys(next);
+        postInputsToWorker();
+      };
+
+      const elapsed = performance.now() - (keypadPressTimesRef.current.get(token) ?? 0);
+      if (runningRef.current && pressedKeypadKeysRef.current.has(token) && elapsed < MIN_INPUT_HOLD_MS) {
+        keypadReleaseTimersRef.current.set(
+          token,
+          setTimeout(doRelease, Math.ceil(MIN_INPUT_HOLD_MS - elapsed))
+        );
+      } else {
+        doRelease();
+      }
+    },
+    [postInputsToWorker]
+  );
 
   const selectedPart = diagram.parts.find((p) => p.id === selectedPartId) ?? null;
   const selectedWire = diagram.wires.find((w) => w.id === selectedWireId) ?? null;
@@ -1472,14 +1609,14 @@ export const App: React.FC = () => {
       </header>
 
       {/* Compact Live Status Telemetry Ribbon */}
-      <div className={`status-strip ${compiling ? 'is-compiling' : ''}`} role="status" aria-live="polite">
+      <div className={`status-strip ${compiling ? 'is-compiling' : ''}`}>
         <div className="status-left">
           <span
             className={`status-dot ${compileError ? 'error' : running ? 'running' : ''}`}
             aria-hidden="true"
           />
           <span className="status-board-tag">{boardDisplayName}</span>
-          <span className="status-text">
+          <span className="status-text" role="status" aria-live="polite">
             {compiling
               ? statusText || t.compiling
               : statusText || (running ? t.statusRunning : t.statusIdle)}
@@ -1494,9 +1631,7 @@ export const App: React.FC = () => {
         <div className="status-right">
           <span className="status-metric">{t.partsCount(diagram.parts.length)}</span>
           <span className="status-metric">{t.wiresCount(diagram.wires.length)}</span>
-          <span className="status-time">
-            {snapshot ? `${(snapshot.timeMs / 1000).toFixed(2)}s` : '0.00s'}
-          </span>
+          <SimClock />
         </div>
       </div>
 
@@ -1601,7 +1736,6 @@ export const App: React.FC = () => {
             <CircuitCanvas
               parts={diagram.parts}
               wires={diagram.wires}
-              snapshot={snapshot}
               running={running}
               mode={mode}
               onModeChange={setMode}
@@ -1656,9 +1790,9 @@ export const App: React.FC = () => {
             aria-label={t.inspector}
           >
             <PartInspector
+              open={inspectorOpen}
               selectedPart={selectedPart}
               selectedWire={selectedWire}
-              snapshot={snapshot}
               pressedButtons={pressedButtons}
               pressedKeypadKeys={pressedKeypadKeys}
               buzzerAudioEnabled={buzzerAudioEnabled}

@@ -7,7 +7,6 @@ import {
   PartInstance,
   ResistanceUnit,
   SIGNAL_WIRE_PALETTE,
-  SimSnapshot,
   WIRE_COLOR_GND,
   WIRE_COLOR_POWER,
   WIRE_COLOR_POWER_3V3,
@@ -23,6 +22,7 @@ import {
 } from '@ardusim/parts';
 import { ActionIcon } from '../components/ActionIcon';
 import { Lang, Messages } from '../i18n/messages';
+import { useSimSnapshot } from '../sim/simSnapshotStore';
 
 const WIRE_COLORS = [
   WIRE_COLOR_POWER,
@@ -126,9 +126,9 @@ const KEYPAD_ROWS = [
 ];
 
 interface PartInspectorProps {
+  open: boolean;
   selectedPart: PartInstance | null;
   selectedWire: Wire | null;
-  snapshot: SimSnapshot | null;
   pressedButtons: Set<string>;
   pressedKeypadKeys: Set<string>;
   buzzerAudioEnabled: boolean;
@@ -150,10 +150,10 @@ interface PartInspectorProps {
   t: Messages;
 }
 
-export const PartInspector: React.FC<PartInspectorProps> = ({
+const PartInspectorInner: React.FC<PartInspectorProps> = ({
+  open,
   selectedPart,
   selectedWire,
-  snapshot,
   pressedButtons,
   pressedKeypadKeys,
   buzzerAudioEnabled,
@@ -174,6 +174,7 @@ export const PartInspector: React.FC<PartInspectorProps> = ({
   lang,
   t,
 }) => {
+  const snapshot = useSimSnapshot(open);
   const [btInput, setBtInput] = useState('');
   const [failedPreviews, setFailedPreviews] = useState<Record<string, boolean>>({});
   useEffect(() => {
@@ -1015,11 +1016,28 @@ export const PartInspector: React.FC<PartInspectorProps> = ({
             </div>
             <button
               type="button"
-              className="btn btn-primary"
-              onPointerDown={() => onPressButton(part.id, true)}
-              onPointerUp={() => onPressButton(part.id, false)}
-              onPointerLeave={() => onPressButton(part.id, false)}
+              className="btn btn-primary inspector-press-btn"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore synthetic pointer ids
+                }
+                onPressButton(part.id, true);
+              }}
+              onPointerUp={(e) => {
+                try {
+                  if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore already-released capture
+                }
+                onPressButton(part.id, false);
+              }}
               onPointerCancel={() => onPressButton(part.id, false)}
+              onLostPointerCapture={() => onPressButton(part.id, false)}
             >
               {t.buttonPress}
             </button>
@@ -1045,11 +1063,28 @@ export const PartInspector: React.FC<PartInspectorProps> = ({
                     <button
                       key={label}
                       type="button"
-                      className={`btn btn-compact ${isDown ? 'btn-accent' : ''}`}
-                      onPointerDown={() => onPressKeypadKey(part.id, r, c, true)}
-                      onPointerUp={() => onPressKeypadKey(part.id, r, c, false)}
-                      onPointerLeave={() => onPressKeypadKey(part.id, r, c, false)}
+                      className={`btn btn-compact keypad-key-btn ${isDown ? 'btn-accent' : ''}`}
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        try {
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                        } catch {
+                          // Ignore synthetic pointer ids
+                        }
+                        onPressKeypadKey(part.id, r, c, true);
+                      }}
+                      onPointerUp={(e) => {
+                        try {
+                          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                            e.currentTarget.releasePointerCapture(e.pointerId);
+                          }
+                        } catch {
+                          // Ignore already-released capture
+                        }
+                        onPressKeypadKey(part.id, r, c, false);
+                      }}
                       onPointerCancel={() => onPressKeypadKey(part.id, r, c, false)}
+                      onLostPointerCapture={() => onPressKeypadKey(part.id, r, c, false)}
                     >
                       {label}
                     </button>
@@ -1475,3 +1510,5 @@ export const PartInspector: React.FC<PartInspectorProps> = ({
     </>
   );
 };
+
+export const PartInspector = React.memo(PartInspectorInner);

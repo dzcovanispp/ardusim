@@ -2140,3 +2140,135 @@ test('AvrSimulator.reset and MultiMcuSimulator relay netlist sync work cleanly',
   assert.equal(snap.relayEnergized['rel1'], true);
   assert.ok((snap.pinVoltages['mcu2:13'] ?? 0) > 4.0);
 });
+
+test('AvrSimulator.setInputs updates pushbutton and keypad nets without resetting smart peripherals', () => {
+  const minimalHex = ':0200000000C03E\n:00000001FF';
+  const m = new Map(testManifests);
+  m.set('arduino-uno', {
+    ...testManifests.get('arduino-uno')!,
+    pins: [
+      ...testManifests.get('arduino-uno')!.pins,
+      { id: '12', label: 'D12', x: 120, y: 14, type: 'digital', avrPort: 'B', avrBit: 4 },
+      { id: '2', label: 'D2', x: 130, y: 14, type: 'digital', avrPort: 'D', avrBit: 2 },
+      { id: '3', label: 'D3', x: 140, y: 14, type: 'digital', avrPort: 'D', avrBit: 3 },
+    ],
+  });
+  m.set('pushbutton', {
+    type: 'pushbutton',
+    category: 'input',
+    width: 56,
+    height: 56,
+    name: { id: 'Button', en: 'Button' },
+    defaultProps: {},
+    pins: [
+      { id: '1a', label: '1a', x: 10, y: 10, type: 'passive' },
+      { id: '2a', label: '2a', x: 46, y: 10, type: 'passive' },
+    ],
+  });
+  m.set('keypad-4x4', {
+    type: 'keypad-4x4',
+    category: 'input',
+    width: 116,
+    height: 126,
+    name: { id: 'Keypad', en: 'Keypad' },
+    defaultProps: {},
+    pins: [
+      { id: 'R1', label: 'R1', x: 10, y: 120, type: 'digital' },
+      { id: 'C1', label: 'C1', x: 50, y: 120, type: 'digital' },
+    ],
+  });
+  m.set('hc-05', {
+    type: 'hc-05',
+    category: 'sensor',
+    width: 96,
+    height: 68,
+    name: { id: 'HC-05', en: 'HC-05' },
+    defaultProps: {},
+    pins: [
+      { id: 'VCC', label: 'VCC', x: 10, y: 60, type: 'power' },
+      { id: 'GND', label: 'GND', x: 24, y: 60, type: 'gnd' },
+      { id: 'TXD', label: 'TXD', x: 38, y: 60, type: 'digital' },
+      { id: 'RXD', label: 'RXD', x: 52, y: 60, type: 'digital' },
+    ],
+  });
+
+  const sim = new AvrSimulator(minimalHex, { board: 'arduino-uno', mcuPartId: 'mcu1' });
+  sim.setCircuit(
+    [
+      { id: 'mcu1', type: 'arduino-uno', x: 0, y: 0, rotation: 0, props: {} },
+      { id: 'btn1', type: 'pushbutton', x: 100, y: 100, rotation: 0, props: {} },
+      { id: 'kp1', type: 'keypad-4x4', x: 200, y: 100, rotation: 0, props: {} },
+      { id: 'bt1', type: 'hc-05', x: 320, y: 100, rotation: 0, props: {} },
+    ],
+    [
+      { id: 'w1', from: { partId: 'btn1', pinId: '1a' }, to: { partId: 'mcu1', pinId: '5V' }, color: '#DC2626' },
+      { id: 'w2', from: { partId: 'btn1', pinId: '2a' }, to: { partId: 'mcu1', pinId: '13' }, color: '#0F6660' },
+      { id: 'w3', from: { partId: 'kp1', pinId: 'R1' }, to: { partId: 'mcu1', pinId: '5V' }, color: '#DC2626' },
+      { id: 'w4', from: { partId: 'kp1', pinId: 'C1' }, to: { partId: 'mcu1', pinId: '12' }, color: '#2563EB' },
+      { id: 'w5', from: { partId: 'bt1', pinId: 'TXD' }, to: { partId: 'mcu1', pinId: '2' }, color: '#F59E0B' },
+      { id: 'w6', from: { partId: 'bt1', pinId: 'RXD' }, to: { partId: 'mcu1', pinId: '3' }, color: '#10B981' },
+    ],
+    m
+  );
+
+  // Capture attached smart peripheral instance; setInputs must preserve it without re-binding.
+  const btDevBefore = (sim as unknown as { attached: { btDevices: Map<string, { dev: unknown }> } })
+    .attached.btDevices.get('bt1')?.dev;
+  assert.ok(btDevBefore);
+
+  sim.setInputs(new Set(['btn1']), new Set());
+  let snap = sim.stepCycles(1000);
+  assert.ok((snap.pinVoltages['mcu1:13'] ?? 0) > 4.0);
+  assert.ok((snap.pinVoltages['mcu1:12'] ?? 0) < 1.0);
+
+  sim.setInputs(new Set(), new Set(['kp1:0:0']));
+  snap = sim.stepCycles(1000);
+  assert.ok((snap.pinVoltages['mcu1:13'] ?? 0) < 1.0);
+  assert.ok((snap.pinVoltages['mcu1:12'] ?? 0) > 4.0);
+
+  const btDevAfter = (sim as unknown as { attached: { btDevices: Map<string, { dev: unknown }> } })
+    .attached.btDevices.get('bt1')?.dev;
+  assert.equal(btDevAfter, btDevBefore);
+});
+
+test('MultiMcuSimulator.setInputs propagates pushbutton press and release across boards', () => {
+  const minimalHex = ':0200000000C03E\n:00000001FF';
+  const m = new Map(testManifests);
+  m.set('pushbutton', {
+    type: 'pushbutton',
+    category: 'input',
+    width: 56,
+    height: 56,
+    name: { id: 'Button', en: 'Button' },
+    defaultProps: {},
+    pins: [
+      { id: '1a', label: '1a', x: 10, y: 10, type: 'passive' },
+      { id: '2a', label: '2a', x: 46, y: 10, type: 'passive' },
+    ],
+  });
+
+  const multi = new MultiMcuSimulator([
+    { partId: 'mcu1', board: 'arduino-uno', hex: minimalHex },
+    { partId: 'mcu2', board: 'arduino-uno', hex: minimalHex },
+  ]);
+  multi.setCircuit(
+    [
+      { id: 'mcu1', type: 'arduino-uno', x: 0, y: 0, rotation: 0, props: {} },
+      { id: 'mcu2', type: 'arduino-uno', x: 300, y: 0, rotation: 0, props: {} },
+      { id: 'btn1', type: 'pushbutton', x: 150, y: 150, rotation: 0, props: {} },
+    ],
+    [
+      { id: 'w1', from: { partId: 'btn1', pinId: '1a' }, to: { partId: 'mcu1', pinId: '5V' }, color: '#DC2626' },
+      { id: 'w2', from: { partId: 'btn1', pinId: '2a' }, to: { partId: 'mcu2', pinId: '13' }, color: '#0F6660' },
+    ],
+    m
+  );
+
+  multi.setInputs(new Set(['btn1']), new Set());
+  let snap = multi.stepCycles(1000);
+  assert.ok((snap.pinVoltages['mcu2:13'] ?? 0) > 4.0);
+
+  multi.setInputs(new Set(), new Set());
+  snap = multi.stepCycles(1000);
+  assert.ok((snap.pinVoltages['mcu2:13'] ?? 0) < 1.0);
+});

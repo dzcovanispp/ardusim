@@ -4,7 +4,6 @@ import {
   PinDef,
   PinRef,
   Point,
-  SimSnapshot,
   Wire,
   buildNetlist,
   getPinWorldPosition,
@@ -19,6 +18,7 @@ import {
 import { PART_MANIFEST_MAP } from '@ardusim/parts';
 import { ActionIcon } from '../components/ActionIcon';
 import { Lang, Messages } from '../i18n/messages';
+import { simSnapshotStore, useSimSnapshot } from '../sim/simSnapshotStore';
 import { PartGraphics } from './PartGraphics';
 
 export type CanvasToolMode = 'auto' | 'wire' | 'move' | 'delete';
@@ -33,7 +33,6 @@ export interface ActiveWireDraft {
 interface CircuitCanvasProps {
   parts: PartInstance[];
   wires: Wire[];
-  snapshot: SimSnapshot | null;
   running: boolean;
   mode: CanvasToolMode;
   onModeChange: (m: CanvasToolMode) => void;
@@ -132,7 +131,11 @@ function distToSegment(px: number, py: number, x1: number, y1: number, x2: numbe
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
-function getKeypadCell(part: PartInstance, world: Point): { row: number; col: number } | null {
+function getKeypadCell(
+  part: PartInstance,
+  world: Point,
+  tolerateMargin = false
+): { row: number; col: number } | null {
   const manifest = PART_MANIFEST_MAP.get(part.type);
   if (!manifest) return null;
   const cx = part.x + manifest.width / 2;
@@ -157,8 +160,10 @@ function getKeypadCell(part: PartInstance, world: Point): { row: number; col: nu
     default:
       break;
   }
-  const lx = rx + manifest.width / 2;
-  const ly = ry + manifest.height / 2;
+  const rawLx = rx + manifest.width / 2;
+  const rawLy = ry + manifest.height / 2;
+  const lx = tolerateMargin ? Math.min(107.9, Math.max(12, rawLx)) : rawLx;
+  const ly = tolerateMargin ? Math.min(107.9, Math.max(12, rawLy)) : rawLy;
   const col = Math.floor((lx - 12) / 24);
   const row = Math.floor((ly - 12) / 24);
   if (row >= 0 && row < 4 && col >= 0 && col < 4) {
@@ -167,10 +172,84 @@ function getKeypadCell(part: PartInstance, world: Point): { row: number; col: nu
   return null;
 }
 
+interface CanvasPartsLayerProps {
+  sortedParts: PartInstance[];
+  mode: CanvasToolMode;
+  pressedButtons: Set<string>;
+  pressedKeypadKeys: Set<string>;
+  selectedPartId: string | null;
+  contextMenuPartId: string | null;
+  mcuCount: number;
+  mcuIndexMap: Map<string, number>;
+  activeMcuId: string | null;
+}
+
+const CanvasPartsLayer: React.FC<CanvasPartsLayerProps> = React.memo(
+  ({
+    sortedParts,
+    mode,
+    pressedButtons,
+    pressedKeypadKeys,
+    selectedPartId,
+    contextMenuPartId,
+    mcuCount,
+    mcuIndexMap,
+    activeMcuId,
+  }) => {
+    const snapshot = useSimSnapshot();
+    const cursor = mode === 'wire' ? 'crosshair' : mode === 'delete' ? 'not-allowed' : 'grab';
+    return (
+      <>
+        {sortedParts.map((part) => {
+          const manifest = PART_MANIFEST_MAP.get(part.type);
+          if (!manifest) return null;
+          const cx = manifest.width / 2;
+          const cy = manifest.height / 2;
+          const sx = part.flipX ? -1 : 1;
+          const sy = part.flipY ? -1 : 1;
+          const partTransform =
+            part.flipX || part.flipY
+              ? `translate(${part.x + cx}, ${part.y + cy}) scale(${sx}, ${sy}) rotate(${part.rotation}) translate(${-cx}, ${-cy})`
+              : `translate(${part.x}, ${part.y}) rotate(${part.rotation} ${cx} ${cy})`;
+          const isSwapped = part.rotation === 90 || part.rotation === 270;
+          const unflipClass = [
+            (isSwapped ? part.flipY : part.flipX) ? 'part-unflip-x' : '',
+            (isSwapped ? part.flipX : part.flipY) ? 'part-unflip-y' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return (
+            <g
+              key={part.id}
+              className={unflipClass || undefined}
+              transform={partTransform}
+              style={{ cursor }}
+            >
+              <PartGraphics
+                part={part}
+                manifest={manifest}
+                snapshot={snapshot}
+                pressed={pressedButtons.has(part.id)}
+                pressedKeypadKeys={pressedKeypadKeys}
+                selected={selectedPartId === part.id || contextMenuPartId === part.id}
+                boardBadge={
+                  mcuCount > 1 && mcuIndexMap.has(part.id)
+                    ? `MCU ${mcuIndexMap.get(part.id)! + 1}`
+                    : undefined
+                }
+                isActiveMcu={mcuCount > 1 && part.id === activeMcuId}
+              />
+            </g>
+          );
+        })}
+      </>
+    );
+  }
+);
+
 export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   parts,
   wires,
-  snapshot,
   running,
   mode,
   onModeChange,
@@ -243,6 +322,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     | { kind: 'keypad'; partId: string; row: number; col: number }
     | null
   >(null);
+  const activeDragPointerIdRef = useRef<number | null>(null);
   const lastCornerTapRef = useRef<{ wireId: string; cornerIdx: number; time: number } | null>(null);
   const loupeTimerRef = useRef<number | null>(null);
 
@@ -452,6 +532,41 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       return null;
     },
     [parts]
+  );
+
+  const findTouchControlAtStage = useCallback(
+    (st: Point): PartInstance | null => {
+      let best: { part: PartInstance; dist: number } | null = null;
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const p = parts[i];
+        if (p.type !== 'pushbutton' && p.type !== 'keypad-4x4') continue;
+        const m = PART_MANIFEST_MAP.get(p.type);
+        if (!m) continue;
+        const cx = p.x + m.width / 2;
+        const cy = p.y + m.height / 2;
+        const wWorld = p.rotation === 90 || p.rotation === 270 ? m.height : m.width;
+        const hWorld = p.rotation === 90 || p.rotation === 270 ? m.width : m.height;
+        const scx = cx * view.scale + view.x;
+        const scy = cy * view.scale + view.y;
+        const sw = wWorld * view.scale;
+        const sh = hWorld * view.scale;
+        const halfHitW = sw / 2 + Math.max(6, (44 - sw) / 2);
+        const halfHitH = sh / 2 + Math.max(6, (44 - sh) / 2);
+        if (
+          st.x >= scx - halfHitW &&
+          st.x <= scx + halfHitW &&
+          st.y >= scy - halfHitH &&
+          st.y <= scy + halfHitH
+        ) {
+          const dist = Math.hypot(st.x - scx, st.y - scy);
+          if (!best || dist < best.dist) {
+            best = { part: p, dist };
+          }
+        }
+      }
+      return best ? best.part : null;
+    },
+    [parts, view]
   );
 
   const fitView = useCallback(() => {
@@ -896,9 +1011,15 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     }, 460);
   };
 
-  const startPartInteraction = (part: PartInstance, world: Point, touchEvent?: React.PointerEvent<SVGSVGElement>) => {
+  const startPartInteraction = (
+    part: PartInstance,
+    world: Point,
+    pointerId: number,
+    touchEvent?: React.PointerEvent<SVGSVGElement>
+  ) => {
     const wasSelected = selectedPartId === part.id;
     onSelectPart(part.id);
+    activeDragPointerIdRef.current = pointerId;
     dragStateRef.current = {
       kind: 'part',
       partId: part.id,
@@ -915,6 +1036,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   };
 
   const startPan = (e: React.PointerEvent<SVGSVGElement>, allowLongPress = false) => {
+    activeDragPointerIdRef.current = e.pointerId;
     dragStateRef.current = {
       kind: 'pan',
       startClient: { x: e.clientX, y: e.clientY },
@@ -931,7 +1053,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       window.clearTimeout(loupeTimerRef.current);
       loupeTimerRef.current = null;
     }
-    const volt = snapshot?.pinVoltages?.[wp.key];
+    const volt = simSnapshotStore.getLatestSnapshot()?.pinVoltages?.[wp.key];
     const vText = running && volt !== undefined ? ` (${volt.toFixed(2)}V)` : '';
     setLoupe({ x: st.x, y: Math.max(36, st.y - (isTouch ? 48 : 22)), text: `${wp.displayLabel}${vText}` });
     handlePinTap(wp);
@@ -952,12 +1074,17 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     }
     pointersRef.current.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
 
+    if (pointersRef.current.size === 1) {
+      suppressNextUpRef.current = false;
+    }
+
     if (pointersRef.current.size === 2) {
       clearLongPress();
       const prevDrag = dragStateRef.current;
       if (prevDrag?.kind === 'button') onPressButton(prevDrag.partId, false);
       else if (prevDrag?.kind === 'keypad') onPressKeypadKey(prevDrag.partId, prevDrag.row, prevDrag.col, false);
       dragStateRef.current = null;
+      activeDragPointerIdRef.current = null;
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[1].clientX - pts[0].clientX, pts[1].clientY - pts[0].clientY);
       const mid = clientToStage((pts[0].clientX + pts[1].clientX) / 2, (pts[0].clientY + pts[1].clientY) / 2);
@@ -1012,6 +1139,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       const handle = findSelectedWireHandle(st, isTouch);
       if (handle) {
         const origPts = selectedRoutedWire.pts.map((p) => ({ x: p.x, y: p.y }));
+        activeDragPointerIdRef.current = e.pointerId;
         if (handle.kind === 'corner') {
           dragStateRef.current = {
             kind: 'wire-corner',
@@ -1058,7 +1186,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     // 3. Dedicated Move mode: never steals taps for wires or pins
     if (mode === 'move') {
       if (hitPart) {
-        startPartInteraction(hitPart, world, touchEvt);
+        startPartInteraction(hitPart, world, e.pointerId, touchEvt);
         return;
       }
       startPan(e, true);
@@ -1084,23 +1212,31 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     //    Interactive controls (pushbutton / keypad) and component bodies strictly beat wires & pins
     //    so touching a button or sensor never gets hijacked by nearby jumper wires.
     if (running) {
-      if (hitNonBbPart?.type === 'pushbutton') {
-        onPressButton(hitNonBbPart.id, true);
-        onSelectPart(hitNonBbPart.id);
-        dragStateRef.current = { kind: 'button', partId: hitNonBbPart.id };
+      const controlPart =
+        hitNonBbPart?.type === 'pushbutton' || hitNonBbPart?.type === 'keypad-4x4'
+          ? hitNonBbPart
+          : isTouch
+            ? findTouchControlAtStage(st)
+            : null;
+      if (controlPart?.type === 'pushbutton') {
+        onPressButton(controlPart.id, true);
+        if (selectedPartId !== controlPart.id) onSelectPart(controlPart.id);
+        activeDragPointerIdRef.current = e.pointerId;
+        dragStateRef.current = { kind: 'button', partId: controlPart.id };
         return;
       }
-      if (hitNonBbPart?.type === 'keypad-4x4') {
-        const cell = getKeypadCell(hitNonBbPart, world);
+      if (controlPart?.type === 'keypad-4x4') {
+        const cell = getKeypadCell(controlPart, world, isTouch);
         if (cell) {
-          onPressKeypadKey(hitNonBbPart.id, cell.row, cell.col, true);
-          onSelectPart(hitNonBbPart.id);
-          dragStateRef.current = { kind: 'keypad', partId: hitNonBbPart.id, row: cell.row, col: cell.col };
+          onPressKeypadKey(controlPart.id, cell.row, cell.col, true);
+          if (selectedPartId !== controlPart.id) onSelectPart(controlPart.id);
+          activeDragPointerIdRef.current = e.pointerId;
+          dragStateRef.current = { kind: 'keypad', partId: controlPart.id, row: cell.row, col: cell.col };
           return;
         }
       }
       if (hitNonBbPart) {
-        startPartInteraction(hitNonBbPart, world, touchEvt);
+        startPartInteraction(hitNonBbPart, world, e.pointerId, touchEvt);
         return;
       }
       if (hitWire) {
@@ -1108,7 +1244,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
         return;
       }
       if (hitPart) {
-        startPartInteraction(hitPart, world, touchEvt);
+        startPartInteraction(hitPart, world, e.pointerId, touchEvt);
         return;
       }
       startPan(e, true);
@@ -1141,7 +1277,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     }
 
     if (hitNonBbPart) {
-      startPartInteraction(hitNonBbPart, world, touchEvt);
+      startPartInteraction(hitNonBbPart, world, e.pointerId, touchEvt);
       return;
     }
 
@@ -1151,7 +1287,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     }
 
     if (hitPart) {
-      startPartInteraction(hitPart, world, touchEvt);
+      startPartInteraction(hitPart, world, e.pointerId, touchEvt);
       return;
     }
 
@@ -1286,7 +1422,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     if (!isTouch) {
       const nearPin = findNearestPinHit(e.clientX, e.clientY, PIN_CAPTURE_MOUSE_PX);
       if (nearPin) {
-        const volt = snapshot?.pinVoltages?.[nearPin.wp.key];
+        const volt = simSnapshotStore.getLatestSnapshot()?.pinVoltages?.[nearPin.wp.key];
         const vText = running && volt !== undefined ? ` (${volt.toFixed(2)}V)` : '';
         setLoupe({ x: st.x, y: Math.max(28, st.y - 16), text: `${nearPin.wp.displayLabel}${vText}` });
         setHoveredPinKey(nearPin.wp.key);
@@ -1300,18 +1436,44 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     clearLongPress();
     pointersRef.current.delete(e.pointerId);
+    try {
+      if ((e.currentTarget as Element).hasPointerCapture?.(e.pointerId)) {
+        (e.currentTarget as Element).releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore already-released pointer capture
+    }
     if (pointersRef.current.size < 2) {
       pinchStartRef.current = null;
     }
 
-    if (suppressNextUpRef.current) {
-      suppressNextUpRef.current = false;
-      dragStateRef.current = null;
+    const isActiveDragPointer =
+      activeDragPointerIdRef.current === null || activeDragPointerIdRef.current === e.pointerId;
+    if (!isActiveDragPointer) {
       return;
     }
 
     const drag = dragStateRef.current;
     dragStateRef.current = null;
+    activeDragPointerIdRef.current = null;
+
+    // Always release pressed interactive controls even if a long-press suppression flag was set
+    if (drag?.kind === 'button') {
+      suppressNextUpRef.current = false;
+      onPressButton(drag.partId, false);
+      return;
+    }
+    if (drag?.kind === 'keypad') {
+      suppressNextUpRef.current = false;
+      onPressKeypadKey(drag.partId, drag.row, drag.col, false);
+      return;
+    }
+
+    if (suppressNextUpRef.current) {
+      suppressNextUpRef.current = false;
+      return;
+    }
+
     if (guides.length > 0 && !wireDraft) {
       setGuides([]);
     }
@@ -1342,14 +1504,6 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       return;
     }
     if (drag?.kind === 'wire-segment') {
-      return;
-    }
-    if (drag?.kind === 'button') {
-      onPressButton(drag.partId, false);
-      return;
-    }
-    if (drag?.kind === 'keypad') {
-      onPressKeypadKey(drag.partId, drag.row, drag.col, false);
       return;
     }
     if (drag?.kind === 'part') {
@@ -1581,6 +1735,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
+          onLostPointerCapture={onPointerUp}
           onWheel={onWheel}
           onContextMenu={onSvgContextMenu}
           role="img"
@@ -1601,48 +1756,17 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           <rect width="100%" height="100%" fill="url(#workbench-pitch)" />
 
           <g data-export-world="true" transform={`translate(${view.x}, ${view.y}) scale(${view.scale})`}>
-            {sortedParts.map((part) => {
-              const manifest = PART_MANIFEST_MAP.get(part.type);
-              if (!manifest) return null;
-              const cx = manifest.width / 2;
-              const cy = manifest.height / 2;
-              const sx = part.flipX ? -1 : 1;
-              const sy = part.flipY ? -1 : 1;
-              const partTransform =
-                part.flipX || part.flipY
-                  ? `translate(${part.x + cx}, ${part.y + cy}) scale(${sx}, ${sy}) rotate(${part.rotation}) translate(${-cx}, ${-cy})`
-                  : `translate(${part.x}, ${part.y}) rotate(${part.rotation} ${cx} ${cy})`;
-              const isSwapped = part.rotation === 90 || part.rotation === 270;
-              const unflipClass = [
-                (isSwapped ? part.flipY : part.flipX) ? 'part-unflip-x' : '',
-                (isSwapped ? part.flipX : part.flipY) ? 'part-unflip-y' : '',
-              ]
-                .filter(Boolean)
-                .join(' ');
-              return (
-                <g
-                  key={part.id}
-                  className={unflipClass || undefined}
-                  transform={partTransform}
-                  style={{ cursor: mode === 'wire' ? 'crosshair' : mode === 'delete' ? 'not-allowed' : 'grab' }}
-                >
-                  <PartGraphics
-                    part={part}
-                    manifest={manifest}
-                    snapshot={snapshot}
-                    pressed={pressedButtons.has(part.id)}
-                    pressedKeypadKeys={pressedKeypadKeys}
-                    selected={selectedPartId === part.id || contextMenu?.partId === part.id}
-                    boardBadge={
-                      mcuParts.length > 1 && mcuIndexMap.has(part.id)
-                        ? `MCU ${mcuIndexMap.get(part.id)! + 1}`
-                        : undefined
-                    }
-                    isActiveMcu={mcuParts.length > 1 && part.id === activeMcuId}
-                  />
-                </g>
-              );
-            })}
+            <CanvasPartsLayer
+              sortedParts={sortedParts}
+              mode={mode}
+              pressedButtons={pressedButtons}
+              pressedKeypadKeys={pressedKeypadKeys}
+              selectedPartId={selectedPartId}
+              contextMenuPartId={contextMenu?.partId ?? null}
+              mcuCount={mcuParts.length}
+              mcuIndexMap={mcuIndexMap}
+              activeMcuId={activeMcuId}
+            />
 
             {routedWires.map(({ wire, fromPin, toPin, d }) => {
               const isSelected = selectedWireId === wire.id;
