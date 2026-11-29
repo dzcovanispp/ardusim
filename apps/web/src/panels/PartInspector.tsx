@@ -127,6 +127,7 @@ const KEYPAD_ROWS = [
 
 interface PartInspectorProps {
   open: boolean;
+  running: boolean;
   selectedPart: PartInstance | null;
   selectedWire: Wire | null;
   pressedButtons: Set<string>;
@@ -152,6 +153,7 @@ interface PartInspectorProps {
 
 const PartInspectorInner: React.FC<PartInspectorProps> = ({
   open,
+  running,
   selectedPart,
   selectedWire,
   pressedButtons,
@@ -250,14 +252,17 @@ const PartInspectorInner: React.FC<PartInspectorProps> = ({
             >
               {t.wireResetShape}
             </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              style={{ flex: 1 }}
-              onClick={() => onDeleteWire(selectedWire.id)}
-            >
-              {t.wireRemove}
-            </button>
+            {!running && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ flex: 1 }}
+                onClick={() => onDeleteWire(selectedWire.id)}
+              >
+                <ActionIcon name="trash" />
+                <span>{t.wireRemove}</span>
+              </button>
+            )}
           </div>
         </div>
       </>
@@ -1489,8 +1494,8 @@ const PartInspectorInner: React.FC<PartInspectorProps> = ({
           </button>
         </div>
 
-        {/* Common rotation & deletion controls (MCU boards can be deleted when 2+ boards exist) */}
-        {(!isMcuBoardType(part.type) || canDeletePart) && (
+        {/* Common rotation & deletion controls (MCU boards can be deleted when 2+ boards exist; deletion hidden while running) */}
+        {(!isMcuBoardType(part.type) || (!running && canDeletePart)) && (
           <div style={{ display: 'flex', gap: 8 }}>
             {!isMcuBoardType(part.type) && (
               <button type="button" className="btn" style={{ flex: 1 }} onClick={() => onRotatePart(part.id)}>
@@ -1498,7 +1503,7 @@ const PartInspectorInner: React.FC<PartInspectorProps> = ({
                 <span>{t.rotate}</span>
               </button>
             )}
-            {canDeletePart && (
+            {!running && canDeletePart && (
               <button type="button" className="btn btn-danger" style={{ flex: 1 }} onClick={() => onDeletePart(part.id)}>
                 <ActionIcon name="trash" />
                 <span>{t.deleteSelected}</span>

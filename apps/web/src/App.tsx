@@ -19,6 +19,7 @@ import {
 } from '@ardusim/sim-core';
 import { PART_MANIFEST_MAP } from '@ardusim/parts';
 import { CanvasToolMode, CircuitCanvas } from './canvas/CircuitCanvas';
+import { isLiveInteractivePart } from './canvas/LivePartControlBar';
 import { CodeEditor } from './editor/CodeEditor';
 import { STARTER_TEMPLATES } from './examples/templates';
 import { Lang, MESSAGES } from './i18n/messages';
@@ -862,6 +863,7 @@ export const App: React.FC = () => {
       setCompileError(null);
       setSerialOutputs({});
       setRunning(true);
+      setMode((m) => (m === 'delete' ? 'auto' : m));
       setStatusText(statusLabel);
       workerRef.current?.postMessage({
         type: 'start',
@@ -985,12 +987,16 @@ export const App: React.FC = () => {
   const handleSelectPart = (id: string | null) => {
     setSelectedPartId(id);
     setSelectedWireId(null);
-    if (id) {
-      const part = diagram.parts.find((p) => p.id === id);
-      if (part && isMcuBoardType(part.type)) setActiveMcuId(part.id);
+    const part = id ? diagram.parts.find((p) => p.id === id) : undefined;
+    if (part && isMcuBoardType(part.type)) setActiveMcuId(part.id);
+    if (!id) {
+      setInspectorOpen(false);
+    } else if (running || (part && isLiveInteractivePart(part.type))) {
+      // Keep inspector closed so LivePartControlBar controls the part without covering wiring
+      setInspectorOpen(false);
+    } else if (isDesktopViewport()) {
+      setInspectorOpen(true);
     }
-    if (!id) setInspectorOpen(false);
-    else if (isDesktopViewport()) setInspectorOpen(true);
   };
 
   const handleSelectWire = (id: string | null) => {
@@ -1287,6 +1293,7 @@ export const App: React.FC = () => {
   };
 
   const handleDeletePart = (partId: string) => {
+    if (running) return;
     const target = diagram.parts.find((p) => p.id === partId);
     if (!target) return;
     const isMcu = isMcuBoardType(target.type);
@@ -1321,6 +1328,7 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteWire = (wireId: string) => {
+    if (running) return;
     commitHistory(diagram.board, diagram.parts, diagram.wires);
     setDiagram((d) => ({ ...d, wires: d.wires.filter((w) => w.id !== wireId) }));
     if (selectedWireId === wireId) {
@@ -1485,7 +1493,7 @@ export const App: React.FC = () => {
       : undefined;
   const activeSerialText = activeMcu ? (serialOutputs[activeMcu.id] ?? '') : '';
   const canDeleteSelectedPart = Boolean(
-    selectedPart && (!isMcuBoardType(selectedPart.type) || mcuParts.length > 1)
+    !running && selectedPart && (!isMcuBoardType(selectedPart.type) || mcuParts.length > 1)
   );
 
   return (
@@ -1756,6 +1764,7 @@ export const App: React.FC = () => {
               onDuplicatePart={handleDuplicatePart}
               onPressButton={handlePressButton}
               onPressKeypadKey={handlePressKeypadKey}
+              onUpdatePartProps={handleUpdatePartProps}
               pressedButtons={pressedButtons}
               pressedKeypadKeys={pressedKeypadKeys}
               canUndo={undoStack.length > 0}
@@ -1791,6 +1800,7 @@ export const App: React.FC = () => {
           >
             <PartInspector
               open={inspectorOpen}
+              running={running}
               selectedPart={selectedPart}
               selectedWire={selectedWire}
               pressedButtons={pressedButtons}

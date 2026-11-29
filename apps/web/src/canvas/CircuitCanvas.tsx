@@ -20,6 +20,11 @@ import { ActionIcon } from '../components/ActionIcon';
 import { Lang, Messages } from '../i18n/messages';
 import { simSnapshotStore, useSimSnapshot } from '../sim/simSnapshotStore';
 import { PartGraphics } from './PartGraphics';
+import {
+  LiveAnchorRect,
+  LivePartControlBar,
+  isLiveInteractivePart,
+} from './LivePartControlBar';
 
 export type CanvasToolMode = 'auto' | 'wire' | 'move' | 'delete';
 
@@ -53,6 +58,7 @@ interface CircuitCanvasProps {
   onDuplicatePart: (partId: string) => void;
   onPressButton: (partId: string, pressed: boolean) => void;
   onPressKeypadKey: (partId: string, row: number, col: number, pressed: boolean) => void;
+  onUpdatePartProps: (partId: string, patch: Record<string, unknown>) => void;
   pressedButtons: Set<string>;
   pressedKeypadKeys: Set<string>;
   canUndo: boolean;
@@ -270,6 +276,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   onDuplicatePart,
   onPressButton,
   onPressKeypadKey,
+  onUpdatePartProps,
   pressedButtons,
   pressedKeypadKeys,
   canUndo,
@@ -297,6 +304,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   const [guides, setGuides] = useState<AlignmentGuide[]>([]);
   const [contextMenu, setContextMenu] = useState<CanvasContextMenu | null>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -332,6 +340,24 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       longPressTimerRef.current = null;
     }
     longPressStartRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      setStageSize((prev) =>
+        prev.width === rect.width && prev.height === rect.height
+          ? prev
+          : { width: rect.width, height: rect.height }
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
 
   useEffect(() => {
@@ -1165,8 +1191,12 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       }
     }
 
-    // 2. Delete mode: unambiguous wire vs deletable component (keep at least 1 MCU board)
+    // 2. Delete mode: unambiguous wire vs deletable component (keep at least 1 MCU board; blocked while running)
     if (mode === 'delete') {
+      if (running) {
+        startPan(e);
+        return;
+      }
       if (hitWire && (!hitNonBbPart || hitWire.dist <= (isTouch ? 9 : 6))) {
         onDeleteWire(hitWire.wire.id);
         return;
@@ -1509,8 +1539,11 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     if (drag?.kind === 'part') {
       if (drag.moved) {
         onMovePart(drag.partId, drag.lastPos.x, drag.lastPos.y, true, false);
-      } else if (drag.wasSelected) {
-        onOpenInspector();
+      } else if (drag.wasSelected && !running) {
+        const tappedPart = parts.find((p) => p.id === drag.partId);
+        if (!tappedPart || !isLiveInteractivePart(tappedPart.type)) {
+          onOpenInspector();
+        }
       }
       return;
     }
@@ -1590,14 +1623,64 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     return m;
   }, [mcuParts]);
   const canDeletePartObj = useCallback(
-    (p: PartInstance) => !isMcuBoardType(p.type) || mcuParts.length > 1,
-    [mcuParts.length]
+    (p: PartInstance) => !running && (!isMcuBoardType(p.type) || mcuParts.length > 1),
+    [running, mcuParts.length]
   );
 
   const selectedPartObj = useMemo(
     () => parts.find((p) => p.id === selectedPartId) ?? null,
     [parts, selectedPartId]
   );
+
+  const isSelectedLivePart = Boolean(selectedPartObj && isLiveInteractivePart(selectedPartObj.type));
+
+  const liveAnchorRect = useMemo<LiveAnchorRect | null>(() => {
+    if (!selectedPartObj || !isLiveInteractivePart(selectedPartObj.type)) return null;
+    const manifest = PART_MANIFEST_MAP.get(selectedPartObj.type);
+    if (!manifest) return null;
+    const cx = selectedPartObj.x + manifest.width / 2;
+    const cy = selectedPartObj.y + manifest.height / 2;
+    const rot = selectedPartObj.rotation === 90 || selectedPartObj.rotation === 270;
+    const halfW = (rot ? manifest.height : manifest.width) / 2;
+    const halfH = (rot ? manifest.width : manifest.height) / 2;
+
+    const left = (cx - halfW) * view.scale + view.x;
+    const right = (cx + halfW) * view.scale + view.x;
+    const top = (cy - halfH) * view.scale + view.y;
+    const bottom = (cy + halfH) * view.scale + view.y;
+
+    let hasUpPins = false;
+    let wireClearBottom = bottom;
+    const maxStubBottom = bottom + 80;
+
+    for (const pin of manifest.pins) {
+      const dir = rotateExitDir(pin.exitDir, selectedPartObj.rotation, selectedPartObj.flipX, selectedPartObj.flipY);
+      if (dir === 'up') hasUpPins = true;
+      const wp = getPinWorldPosition(selectedPartObj, manifest, pin);
+      const pinStageY = wp.y * view.scale + view.y + 12;
+      if (pinStageY > wireClearBottom) {
+        wireClearBottom = Math.min(pinStageY, maxStubBottom);
+      }
+    }
+
+    for (const rw of routedWires) {
+      if (rw.pts.length < 2) continue;
+      if (rw.wire.from.partId === selectedPartObj.id) {
+        const stubY = rw.pts[1].y * view.scale + view.y;
+        if (stubY > wireClearBottom) {
+          wireClearBottom = Math.min(stubY, maxStubBottom);
+        }
+      }
+      if (rw.wire.to.partId === selectedPartObj.id) {
+        const stubY = rw.pts[rw.pts.length - 2].y * view.scale + view.y;
+        if (stubY > wireClearBottom) {
+          wireClearBottom = Math.min(stubY, maxStubBottom);
+        }
+      }
+    }
+
+    return { left, top, right, bottom, wireClearBottom, hasUpPins };
+  }, [selectedPartObj, view, routedWires]);
 
   const selectedLabel = useMemo(() => {
     if (selectedPartObj) {
@@ -1606,9 +1689,6 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     if (selectedWireId) return t.modeWire;
     return '';
   }, [selectedPartObj, selectedWireId, lang, t.modeWire]);
-
-  const canDeleteSelected =
-    Boolean(selectedWireId) || (Boolean(selectedPartObj) && canDeletePartObj(selectedPartObj!));
 
   const ctxPartObj = useMemo(
     () => (contextMenu?.partId ? parts.find((p) => p.id === contextMenu.partId) ?? null : null),
@@ -1667,6 +1747,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
             type="button"
             className={`btn btn-compact ${mode === 'delete' ? 'btn-danger' : ''}`}
             onClick={() => onModeChange('delete')}
+            disabled={running}
             aria-pressed={mode === 'delete'}
             title={t.modeDeleteHint}
           >
@@ -2089,7 +2170,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                   <span className="context-menu-label">{t.inspector}</span>
                 </button>
 
-                {canDeletePartObj(ctxPartObj) && (
+                {!running && canDeletePartObj(ctxPartObj) && (
                   <>
                     <div className="context-menu-divider" role="separator" />
                     <button
@@ -2179,14 +2260,33 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           </div>
         )}
 
-        {/* Quick-action bar when a part or wire is selected and Inspector is closed */}
-        {!wireDraft && !inspectorOpen && !contextMenu && (selectedPartObj || selectedWireId) && (
-          <div className="selection-pill" role="toolbar" aria-label={t.inspector}>
+        {/* Live on-canvas control bar for interactive parts (never covers wiring, no delete X) */}
+        {!wireDraft && !inspectorOpen && !contextMenu && selectedPartObj && isSelectedLivePart && (
+          <LivePartControlBar
+            part={selectedPartObj}
+            running={running}
+            lang={lang}
+            t={t}
+            pressedButtons={pressedButtons}
+            pressedKeypadKeys={pressedKeypadKeys}
+            onPressButton={onPressButton}
+            onPressKeypadKey={onPressKeypadKey}
+            onUpdatePartProps={onUpdatePartProps}
+            onOpenInspector={onOpenInspector}
+            onClose={() => onSelectPart(null)}
+            anchorRect={liveAnchorRect}
+            stageSize={stageSize}
+          />
+        )}
+
+        {/* Quick-action bar for non-interactive parts or wires when Inspector is closed */}
+        {!wireDraft && !inspectorOpen && !contextMenu && ((selectedPartObj && !isSelectedLivePart) || selectedWireId) && (
+          <div className="selection-pill" role="toolbar" aria-label={t.inspector} data-export-ignore="true">
             {selectedLabel && <span className="selection-pill-label">{selectedLabel}</span>}
             <button type="button" className="btn btn-compact btn-primary" onClick={onOpenInspector}>
               {t.inspector}
             </button>
-            {selectedPartObj && (
+            {!running && selectedPartObj && (
               <>
                 <button
                   type="button"
@@ -2208,7 +2308,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                 </button>
               </>
             )}
-            {selectedPartObj && !isMcuBoardType(selectedPartObj.type) && (
+            {!running && selectedPartObj && !isMcuBoardType(selectedPartObj.type) && (
               <button
                 type="button"
                 className="btn btn-compact btn-icon"
@@ -2219,22 +2319,18 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                 <ActionIcon name="rotate" />
               </button>
             )}
-            {canDeleteSelected && (
-              <button
-                type="button"
-                className="btn btn-compact btn-icon btn-danger"
-                onClick={() => {
-                  if (selectedPartObj) onDeletePart(selectedPartObj.id);
-                  else if (selectedWireId) onDeleteWire(selectedWireId);
-                }}
-                aria-label={t.deleteSelected}
-                title={t.deleteSelected}
-              >
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-                </svg>
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn btn-compact btn-icon"
+              onClick={() => {
+                onSelectPart(null);
+                onSelectWire(null);
+              }}
+              aria-label={t.close}
+              title={t.close}
+            >
+              <ActionIcon name="close" size={14} />
+            </button>
           </div>
         )}
 

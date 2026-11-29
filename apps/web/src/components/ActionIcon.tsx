@@ -12,7 +12,10 @@ export type ActionIconName =
   | 'duplicate'
   | 'paste'
   | 'fit'
-  | 'wand';
+  | 'wand'
+  | 'close'
+  | 'bluetooth'
+  | 'grid';
 
 export const ActionIcon: React.FC<{ name: ActionIconName; size?: number }> = ({ name, size = 15 }) => (
   <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -69,6 +72,20 @@ export const ActionIcon: React.FC<{ name: ActionIconName; size?: number }> = ({ 
       <>
         <path d="M2.8 13.2L9.4 6.6M8.2 5.4L10.6 7.8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
         <path d="M11.5 2V4.4M10.3 3.2H12.7M13.2 6.8V8.6M12.3 7.7H14.1M6.2 2.4V3.8M5.5 3.1H6.9" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+      </>
+    )}
+    {name === 'close' && (
+      <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    )}
+    {name === 'bluetooth' && (
+      <path d="M4.5 5L11.5 11L8 14V2L11.5 5L4.5 11" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    )}
+    {name === 'grid' && (
+      <>
+        <rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
+        <rect x="9" y="2.5" width="4.5" height="4.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
+        <rect x="2.5" y="9" width="4.5" height="4.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
+        <rect x="9" y="9" width="4.5" height="4.5" rx="1" stroke="currentColor" strokeWidth="1.5" />
       </>
     )}
   </svg>

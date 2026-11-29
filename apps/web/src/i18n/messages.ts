@@ -233,6 +233,13 @@ export interface Messages {
   autoWireToast: (parts: number, wires: number) => string;
   autoWireEmptyToast: string;
   autoWireAlreadyWiredToast: string;
+  openBtTerminal: string;
+  resetZero: string;
+  keypadExpand: string;
+  keypadCompact: string;
+  liveControlLabel: string;
+  closeControl: string;
+  btMessages: string;
 }
 
 export const MESSAGES: Record<Lang, Messages> = {
@@ -472,6 +479,13 @@ export const MESSAGES: Record<Lang, Messages> = {
         : `Auto-Wire: ${wires} kabel tersambung`,
     autoWireEmptyToast: 'Tidak ada pin komponen terdeteksi di kode sketch',
     autoWireAlreadyWiredToast: 'Semua pin kode sudah tersambung di kanvas',
+    openBtTerminal: 'Buka Terminal BT',
+    resetZero: 'Reset 0°',
+    keypadExpand: 'Perluas Keypad 4×4',
+    keypadCompact: 'Mode Baris Ringkas',
+    liveControlLabel: 'Kontrol Langsung Komponen',
+    closeControl: 'Tutup Kontrol',
+    btMessages: 'pesan',
   },
   en: {
     appName: 'ArduSim',
@@ -709,5 +723,12 @@ export const MESSAGES: Record<Lang, Messages> = {
         : `Auto-Wire: ${wires} wires connected`,
     autoWireEmptyToast: 'No component pins detected in sketch code',
     autoWireAlreadyWiredToast: 'All sketch pins are already wired on canvas',
+    openBtTerminal: 'Open BT Terminal',
+    resetZero: 'Reset 0°',
+    keypadExpand: 'Expand 4×4 Keypad',
+    keypadCompact: 'Compact Row Mode',
+    liveControlLabel: 'Live Component Controls',
+    closeControl: 'Close Controls',
+    btMessages: 'msgs',
   },
 };
