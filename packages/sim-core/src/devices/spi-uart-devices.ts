@@ -3,6 +3,14 @@ import { Max7219State, StepperVisualState } from '../types.js';
 import { SetDigitalPinFn } from './timing-devices.js';
 
 /**
+ * MAX7219 BCD decode (register 0x09) to 7-segment pattern for digits 0..15.
+ * Bit order matches the datasheet segments DP,G,F,E,D,C,B,A.
+ */
+const SEVEN_SEG_DECODE = [
+  0x7e, 0x30, 0x6d, 0x79, 0x33, 0x5b, 0x5f, 0x70, 0x7f, 0x7b, 0x77, 0x1f, 0x4e, 0x3d, 0x4f, 0x47,
+];
+
+/**
  * MAX7219 8x8 LED Matrix Controller.
  * Supports BOTH bit-banged shiftOut / LedControl (DIN, CLK, CS) and hardware SPI.transfer().
  */
@@ -10,6 +18,9 @@ export class Max7219Matrix {
   private rows = new Uint8Array(8);
   private shutdown = true;
   private displayTest = false;
+  private decodeMode = 0;
+  private intensity = 0x0f;
+  private scanLimit = 7;
 
   private shiftReg = 0;
   private bitCount = 0;
@@ -54,6 +65,12 @@ export class Max7219Matrix {
   private applyRegister(reg: number, val: number): void {
     if (reg >= 1 && reg <= 8) {
       this.rows[reg - 1] = val;
+    } else if (reg === 0x09) {
+      this.decodeMode = val & 0xff;
+    } else if (reg === 0x0a) {
+      this.intensity = val & 0x0f;
+    } else if (reg === 0x0b) {
+      this.scanLimit = val & 0x07;
     } else if (reg === 0x0c) {
       this.shutdown = (val & 0x01) === 0;
     } else if (reg === 0x0f) {
@@ -63,12 +80,22 @@ export class Max7219Matrix {
 
   getState(): Max7219State {
     if (this.displayTest) {
-      return { rows: [255, 255, 255, 255, 255, 255, 255, 255], active: true };
+      return { rows: [255, 255, 255, 255, 255, 255, 255, 255], active: true, intensity: this.intensity };
     }
     if (this.shutdown) {
-      return { rows: [0, 0, 0, 0, 0, 0, 0, 0], active: false };
+      return { rows: [0, 0, 0, 0, 0, 0, 0, 0], active: false, intensity: this.intensity };
     }
-    return { rows: Array.from(this.rows), active: true };
+    // Honour the scan-limit (undriven digits stay dark) and the per-digit
+    // BCD/7-segment decode mode instead of echoing raw register bytes.
+    const rows = Array.from(this.rows);
+    for (let i = 0; i < 8; i++) {
+      if (i > this.scanLimit) {
+        rows[i] = 0;
+      } else if (((this.decodeMode >> i) & 1) !== 0) {
+        rows[i] = SEVEN_SEG_DECODE[rows[i] & 0x0f];
+      }
+    }
+    return { rows, active: true, intensity: this.intensity };
   }
 }
 
@@ -486,7 +513,12 @@ export class SoftUartDevice {
 }
 
 /** Generates valid NMEA-0183 $GPGGA and $GPRMC sentences with real XOR checksum. */
-export function buildNmeaSentence(latDeg: number, lonDeg: number, speedKnots = 1.2): string {
+export function buildNmeaSentence(
+  latDeg: number,
+  lonDeg: number,
+  speedKnots = 1.2,
+  when: Date = new Date()
+): string {
   const fmtCoord = (val: number, isLon: boolean) => {
     const abs = Math.abs(val);
     const deg = Math.floor(abs);
@@ -497,7 +529,10 @@ export function buildNmeaSentence(latDeg: number, lonDeg: number, speedKnots = 1
   };
   const ns = latDeg >= 0 ? 'N' : 'S';
   const ew = lonDeg >= 0 ? 'E' : 'W';
-  const body = `GPRMC,120000.00,A,${fmtCoord(latDeg, false)},${ns},${fmtCoord(lonDeg, true)},${ew},${speedKnots.toFixed(1)},0.0,201126,,,A`;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const time = `${pad2(when.getUTCHours())}${pad2(when.getUTCMinutes())}${pad2(when.getUTCSeconds())}.00`;
+  const date = `${pad2(when.getUTCDate())}${pad2(when.getUTCMonth() + 1)}${pad2(when.getUTCFullYear() % 100)}`;
+  const body = `GPRMC,${time},A,${fmtCoord(latDeg, false)},${ns},${fmtCoord(lonDeg, true)},${ew},${speedKnots.toFixed(1)},0.0,${date},,,A`;
   let cs = 0;
   for (let i = 0; i < body.length; i++) cs ^= body.charCodeAt(i);
   return `$${body}*${cs.toString(16).toUpperCase().padStart(2, '0')}\r\n`;

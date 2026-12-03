@@ -48,6 +48,7 @@ let timerId: ReturnType<typeof setTimeout> | null = null;
 let lastWallTime = 0;
 let activeSessionId = 0;
 const serialChunks = new Map<string, string>();
+const serialDecoders = new Map<string, TextDecoder>();
 
 function stopLoop(): void {
   if (timerId !== null) {
@@ -63,6 +64,7 @@ function stopLoop(): void {
     multiSim = null;
   }
   serialChunks.clear();
+  serialDecoders.clear();
 }
 
 self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
@@ -119,7 +121,17 @@ self.onmessage = (event: MessageEvent<WorkerInMessage>) => {
     const mySessionId = msg.sessionId;
     try {
       const appendByte = (mcuPartId: string, byte: number) => {
-        serialChunks.set(mcuPartId, (serialChunks.get(mcuPartId) ?? '') + String.fromCharCode(byte));
+        let decoder = serialDecoders.get(mcuPartId);
+        if (!decoder) {
+          // Streaming decode so multi-byte UTF-8 (e.g. "°" printed over Serial)
+          // stays intact across byte-at-a-time callbacks.
+          decoder = new TextDecoder('utf-8');
+          serialDecoders.set(mcuPartId, decoder);
+        }
+        const text = decoder.decode(new Uint8Array([byte]), { stream: true });
+        if (text.length > 0) {
+          serialChunks.set(mcuPartId, (serialChunks.get(mcuPartId) ?? '') + text);
+        }
       };
 
       if (msg.mcus.length === 1) {

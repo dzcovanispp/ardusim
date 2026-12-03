@@ -91,7 +91,7 @@ export interface AvrSimulationCallbacks {
 
 interface AttachedPeripherals {
   pinCallbacks: Map<string, Array<(state: PinState) => void>>;
-  drivenMcuPins: Set<string>;
+  drivenMcuPins: Map<string, boolean>;
   servos: Map<string, { dev: ServoDevice; sigKey: string }>;
   servos360: Map<string, { dev: ContinuousServoDevice; sigKey: string }>;
   buzzers: Map<string, { dev: BuzzerDevice; sigKey: string }>;
@@ -143,7 +143,7 @@ export class AvrSimulator {
 
   private attached: AttachedPeripherals = {
     pinCallbacks: new Map(),
-    drivenMcuPins: new Set(),
+    drivenMcuPins: new Map(),
     servos: new Map(),
     servos360: new Map(),
     buzzers: new Map(),
@@ -396,7 +396,7 @@ export class AvrSimulator {
   private bindSmartPeripherals(): void {
     const prev = this.attached;
     const pinCallbacks = new Map<string, Array<(state: PinState) => void>>();
-    const drivenMcuPins = new Set<string>();
+    const drivenMcuPins = new Map<string, boolean>();
     const servos = new Map<string, { dev: ServoDevice; sigKey: string }>();
     const servos360 = new Map<string, { dev: ContinuousServoDevice; sigKey: string }>();
     const buzzers = new Map<string, { dev: BuzzerDevice; sigKey: string }>();
@@ -432,6 +432,7 @@ export class AvrSimulator {
     const sdaPinId = mcuPart?.type === 'arduino-mega' ? '20' : 'A4';
     const sclPinId = mcuPart?.type === 'arduino-mega' ? '21' : 'A5';
     const hwMosiKey = this.board === 'arduino-mega' ? 'B:2' : 'B:3';
+    const hwMisoKey = this.board === 'arduino-mega' ? 'B:3' : 'B:4';
     const hwSckKey = this.board === 'arduino-mega' ? 'B:1' : 'B:5';
     const mcuSdaNet = mcuPart ? this.netlist.pinToNet.get(`${mcuPart.id}:${sdaPinId}`) : undefined;
     const mcuSclNet = mcuPart ? this.netlist.pinToNet.get(`${mcuPart.id}:${sclPinId}`) : undefined;
@@ -451,12 +452,16 @@ export class AvrSimulator {
           if (echoPort) {
             const trigKey = `${trig.avrPort}:${trig.avrBit}`;
             const echoKey = `${echo.avrPort}:${echo.avrBit}`;
-            drivenMcuPins.add(`${echo.mcuPartId}:${echo.pinId}`);
+            const echoPinKey = `${echo.mcuPartId}:${echo.pinId}`;
+            drivenMcuPins.set(echoPinKey, false);
             const old = prev.ultrasonics.get(part.id);
             const dev =
               old && old.trigKey === trigKey && old.echoKey === echoKey
                 ? old.dev
-                : new HcSr04Device(this.cpu, UNO_CLOCK_HZ, (high) => echoPort.setPin(echo.avrBit, high));
+                : new HcSr04Device(this.cpu, UNO_CLOCK_HZ, (high) => {
+                    echoPort.setPin(echo.avrBit, high);
+                    drivenMcuPins.set(echoPinKey, high);
+                  });
             dev.distanceCm = finite(part.props.distanceCm, 45);
             if (!old || old.echoKey !== echoKey) echoPort.setPin(echo.avrBit, false);
             addPinCb(trig.avrPort, trig.avrBit, (st) => dev.onTrigChange(st === PinState.High));
@@ -469,12 +474,16 @@ export class AvrSimulator {
           const dataPort = this.ports.get(data.avrPort);
           if (dataPort) {
             const dataKey = `${data.avrPort}:${data.avrBit}`;
-            drivenMcuPins.add(`${data.mcuPartId}:${data.pinId}`);
+            const dataPinKey = `${data.mcuPartId}:${data.pinId}`;
+            drivenMcuPins.set(dataPinKey, true);
             const old = prev.dhts.get(part.id);
             const dev =
               old && old.dataKey === dataKey
                 ? old.dev
-                : new DhtDevice(this.cpu, UNO_CLOCK_HZ, (high) => dataPort.setPin(data.avrBit, high));
+                : new DhtDevice(this.cpu, UNO_CLOCK_HZ, (high) => {
+                    dataPort.setPin(data.avrBit, high);
+                    drivenMcuPins.set(dataPinKey, high);
+                  });
             dev.temperatureC = finite(part.props.tempC, 27.5);
             dev.humidityPct = finite(part.props.humidityPct, 60);
             dev.model = part.props.model === 'DHT11' ? 'DHT11' : 'DHT22';
@@ -580,6 +589,20 @@ export class AvrSimulator {
       } else if (part.type === 'rfid-rc522') {
         const cs = this.findConnectedMcuPin(part.id, 'SDA');
         const rst = this.findConnectedMcuPin(part.id, 'RST');
+        const mosi = this.findConnectedMcuPin(part.id, 'MOSI');
+        const miso = this.findConnectedMcuPin(part.id, 'MISO');
+        const sck = this.findConnectedMcuPin(part.id, 'SCK');
+        // The reader only answers real hardware-SPI traffic: require SS, MOSI,
+        // MISO and SCK all on the board's SPI pins before attaching it.
+        const busWired =
+          cs !== null &&
+          mosi !== null &&
+          miso !== null &&
+          sck !== null &&
+          `${mosi.avrPort}:${mosi.avrBit}` === hwMosiKey &&
+          `${miso.avrPort}:${miso.avrBit}` === hwMisoKey &&
+          `${sck.avrPort}:${sck.avrBit}` === hwSckKey;
+        if (!busWired) continue;
         const rfid = prev.rfids.get(part.id) ?? new Mfrc522Device();
         rfid.cardPresent = Boolean(part.props.cardPresent);
         if (typeof part.props.uid === 'string') rfid.setUidHex(part.props.uid);
@@ -600,12 +623,16 @@ export class AvrSimulator {
           const txPort = this.ports.get(tx.avrPort);
           if (txPort) {
             const txKey = `${tx.avrPort}:${tx.avrBit}`;
-            drivenMcuPins.add(`${tx.mcuPartId}:${tx.pinId}`);
+            const txPinKey = `${tx.mcuPartId}:${tx.pinId}`;
+            drivenMcuPins.set(txPinKey, true);
             const old = prev.gpsDevices.get(part.id);
             const dev =
               old && old.txKey === txKey
                 ? old.dev
-                : new SoftUartDevice(this.cpu, UNO_CLOCK_HZ, (h) => txPort.setPin(tx.avrBit, h), null, 9600);
+                : new SoftUartDevice(this.cpu, UNO_CLOCK_HZ, (h) => {
+                    txPort.setPin(tx.avrBit, h);
+                    drivenMcuPins.set(txPinKey, h);
+                  }, null, 9600);
             gpsDevices.set(part.id, { dev, txKey, lastEmitMs: old?.lastEmitMs ?? -950 });
           }
         }
@@ -616,7 +643,8 @@ export class AvrSimulator {
         const rxKey = rx ? `${rx.avrPort}:${rx.avrBit}` : '';
         const txPort = tx ? this.ports.get(tx.avrPort) : undefined;
         const rxPort = rx ? this.ports.get(rx.avrPort) : undefined;
-        if (tx && txPort) drivenMcuPins.add(`${tx.mcuPartId}:${tx.pinId}`);
+        const txPinKey = tx ? `${tx.mcuPartId}:${tx.pinId}` : '';
+        if (tx && txPort) drivenMcuPins.set(txPinKey, true);
         const old = prev.btDevices.get(part.id);
         const dev =
           old && old.txKey === txKey && old.rxKey === rxKey
@@ -624,7 +652,12 @@ export class AvrSimulator {
             : new SoftUartDevice(
                 this.cpu,
                 UNO_CLOCK_HZ,
-                tx && txPort ? (h) => txPort.setPin(tx.avrBit, h) : null,
+                tx && txPort
+                  ? (h) => {
+                      txPort.setPin(tx.avrBit, h);
+                      drivenMcuPins.set(txPinKey, h);
+                    }
+                  : null,
                 rx && rxPort ? () => rxPort.pinState(rx.avrBit) === PinState.High : null,
                 9600
               );
@@ -692,7 +725,7 @@ export class AvrSimulator {
     for (const old of this.attached.btDevices.values()) old.dev.dispose();
     this.attached = {
       pinCallbacks: new Map(),
-      drivenMcuPins: new Set(),
+      drivenMcuPins: new Map(),
       servos: new Map(),
       servos360: new Map(),
       buzzers: new Map(),
@@ -760,7 +793,15 @@ export class AvrSimulator {
 
       let mode: PinModeState;
       let outputVoltage = 0;
-      if (st === PinState.Input) {
+      const drivenLevel = this.attached.drivenMcuPins.get(`${mcuPart.id}:${pin.id}`);
+      const deviceDriven =
+        drivenLevel !== undefined && (st === PinState.Input || st === PinState.InputPullUp);
+      if (deviceDriven) {
+        // A peripheral (DHT, HC-SR04 echo, soft-UART TX) owns this line: model it
+        // as an actively driven node so the netlist sees the real level.
+        outputVoltage = drivenLevel ? 5.0 : 0;
+        mode = drivenLevel ? 'OUTPUT_HIGH' : 'OUTPUT_LOW';
+      } else if (st === PinState.Input) {
         mode = 'INPUT';
       } else if (st === PinState.InputPullUp) {
         mode = 'INPUT_PULLUP';

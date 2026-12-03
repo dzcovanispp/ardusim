@@ -106,6 +106,7 @@ export interface MotorVisualState {
 export interface Max7219State {
   rows: number[]; // 8 bytes
   active: boolean;
+  intensity?: number; // 0..15 from register 0x0A
 }
 
 export interface StepperVisualState {

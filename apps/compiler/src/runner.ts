@@ -58,10 +58,77 @@ export function parseTimeoutEnv(raw: string | undefined, fallback = DEFAULT_COMP
   return Number.isInteger(n) && n >= 1000 ? n : fallback;
 }
 
-function stripCCommentsPreservingLines(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\r\n]/g, ' '))
-    .replace(/\/\/[^\r\n]*/g, '');
+interface StrippedSketch {
+  /** Comments blanked to spaces; string and char literals kept verbatim. */
+  text: string;
+  /** true only for characters that are real code (not comment, not literal). */
+  codeMask: boolean[];
+}
+
+function stripCCommentsPreservingLines(source: string): StrippedSketch {
+  const chars = source.split('');
+  const codeMask = new Array<boolean>(chars.length).fill(true);
+  let state: 'code' | 'line' | 'block' | 'string' | 'char' = 'code';
+  let i = 0;
+  while (i < chars.length) {
+    const c = chars[i];
+    const next = chars[i + 1];
+    if (state === 'code') {
+      if (c === '/' && next === '/') {
+        state = 'line';
+        codeMask[i] = false;
+        chars[i] = ' ';
+        i++;
+        codeMask[i] = false;
+        chars[i] = ' ';
+      } else if (c === '/' && next === '*') {
+        state = 'block';
+        codeMask[i] = false;
+        chars[i] = ' ';
+        i++;
+        codeMask[i] = false;
+        chars[i] = ' ';
+      } else if (c === '"') {
+        state = 'string';
+        codeMask[i] = false;
+      } else if (c === "'") {
+        state = 'char';
+        codeMask[i] = false;
+      }
+    } else if (state === 'line') {
+      if (c === '\n' || c === '\r') {
+        state = 'code';
+      } else {
+        codeMask[i] = false;
+        chars[i] = ' ';
+      }
+    } else if (state === 'block') {
+      if (c === '*' && next === '/') {
+        codeMask[i] = false;
+        chars[i] = ' ';
+        i++;
+        codeMask[i] = false;
+        chars[i] = ' ';
+        state = 'code';
+      } else if (c !== '\n' && c !== '\r') {
+        codeMask[i] = false;
+        chars[i] = ' ';
+      }
+    } else {
+      // String or char literal: keep the text so #include "..."/<...> keeps parsing,
+      // but mask it from code-only checks.
+      const quote = state === 'string' ? '"' : "'";
+      codeMask[i] = false;
+      if (c === '\\') {
+        if (i + 1 < chars.length) codeMask[i + 1] = false;
+        i += 2;
+        continue;
+      }
+      if (c === quote || c === '\n' || c === '\r') state = 'code';
+    }
+    i++;
+  }
+  return { text: chars.join(''), codeMask };
 }
 
 /** Blocks path traversal, macro includes, or absolute filesystem includes such as `#include "/etc/passwd"`. */
@@ -77,7 +144,22 @@ export function validateSketchSafety(sketch: string): void {
     );
   }
 
-  const normalized = stripCCommentsPreservingLines(sketch.replace(/\\\r?\n/g, ''));
+  const stripped = stripCCommentsPreservingLines(sketch.replace(/\\\r?\n/g, ''));
+  const normalized = stripped.text;
+
+  // Digraphs (%:include ...) expand to preprocessor directives after the #-based
+  // checks run, so reject them wherever they appear in real code.
+  const digraphPattern = /%:/g;
+  let digraph: RegExpExecArray | null;
+  while ((digraph = digraphPattern.exec(normalized)) !== null) {
+    if (stripped.codeMask[digraph.index] === true) {
+      throw new CompileError(
+        'Disallowed digraph preprocessor directive',
+        'Security policy blocked #include directive',
+        400
+      );
+    }
+  }
 
   if (/^\s*#\s*(?:include_next|import)\b/m.test(normalized)) {
     throw new CompileError(

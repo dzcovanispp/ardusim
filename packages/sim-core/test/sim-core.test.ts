@@ -7,11 +7,13 @@ import {
   autoWireFromSketch,
   AvrSimulator,
   buildNetlist,
+  buildNmeaSentence,
   ContinuousServoDevice,
   getPinWorldPosition,
   I2CBusRouter,
   I2CDevice,
   Mfrc522Device,
+  Max7219Matrix,
   moveWireCorner,
   moveWireSegment,
   MultiMcuSimulator,
@@ -2271,4 +2273,85 @@ test('MultiMcuSimulator.setInputs propagates pushbutton press and release across
   multi.setInputs(new Set(), new Set());
   snap = multi.stepCycles(1000);
   assert.ok((snap.pinVoltages['mcu2:13'] ?? 0) < 1.0);
+});
+
+test('relay module input pull bias keeps a floating MCU pin from energizing the coil', () => {
+  const m = new Map<string, PartManifest>(testManifests);
+  const relayPins = [
+    { id: 'VCC', label: 'VCC', x: 6, y: 20, type: 'power' as const },
+    { id: 'GND', label: 'GND', x: 6, y: 36, type: 'gnd' as const },
+    { id: 'IN', label: 'IN', x: 6, y: 52, type: 'digital' as const },
+    { id: 'NO', label: 'NO', x: 86, y: 20, type: 'passive' as const },
+    { id: 'COM', label: 'COM', x: 86, y: 36, type: 'passive' as const },
+    { id: 'NC', label: 'NC', x: 86, y: 52, type: 'passive' as const },
+  ];
+  m.set('relay', {
+    type: 'relay',
+    category: 'output',
+    width: 92,
+    height: 72,
+    name: { id: 'Relay', en: 'Relay' },
+    defaultProps: { activeLow: true },
+    pins: relayPins,
+  });
+
+  const wires: Wire[] = [
+    { id: 'r1', from: { partId: 'u1', pinId: '5V' }, to: { partId: 'rel1', pinId: 'VCC' }, color: '#DC2626' },
+    { id: 'r2', from: { partId: 'u1', pinId: 'GND.1' }, to: { partId: 'rel1', pinId: 'GND' }, color: '#1F2937' },
+    // IN wired to D13 but the sketch never drives it (INPUT / high-Z)
+    { id: 'r3', from: { partId: 'u1', pinId: '13' }, to: { partId: 'rel1', pinId: 'IN' }, color: '#2563EB' },
+  ];
+
+  const solver = new PassiveCircuitSolver();
+  for (const activeLow of [true, false]) {
+    const parts: PartInstance[] = [
+      { id: 'u1', type: 'arduino-uno', x: 0, y: 0, rotation: 0, props: {} },
+      { id: 'rel1', type: 'relay', x: 0, y: 0, rotation: 0, props: { activeLow } },
+    ];
+    const idle = solver.solve(
+      parts,
+      m,
+      buildNetlist(parts, wires, m),
+      [{ pinKey: 'u1:13', mode: 'INPUT', outputVoltage: 0 }],
+      0.01
+    );
+    assert.equal(idle.relayEnergized.rel1, false, `activeLow=${activeLow}: floating input must not energize the coil`);
+  }
+});
+
+test('MAX7219 honours BCD decode mode and scan limit in getState', () => {
+  const dev = new Max7219Matrix();
+  const shift = (reg: number, val: number) => {
+    dev.onCsChange(false);
+    const frame = ((reg & 0x0f) << 8) | (val & 0xff);
+    for (let bit = 15; bit >= 0; bit--) {
+      dev.onDinChange(((frame >> bit) & 1) === 1);
+      dev.onClkChange(false);
+      dev.onClkChange(true);
+    }
+    dev.onCsChange(true);
+  };
+
+  shift(0x0c, 0x01); // leave shutdown
+  shift(0x0b, 0x00); // scan limit: digit 0 only
+  shift(0x09, 0x01); // decode mode: digit 0 as BCD
+  shift(0x0a, 0x07); // intensity 7
+  shift(0x01, 0x05); // digit 0 = 5
+  shift(0x02, 0x7f); // digit 1 outside the scan limit
+
+  const st = dev.getState();
+  assert.equal(st.active, true);
+  assert.equal(st.rows[0], 0x5b, 'digit 5 should decode to segments B,D,E,F,G');
+  assert.equal(st.rows[1], 0, 'digit outside scan limit must stay dark');
+  assert.equal(st.intensity, 7);
+});
+
+test('buildNmeaSentence stamps the supplied UTC date/time into $GPRMC', () => {
+  const sentence = buildNmeaSentence(0, 0, 1.2, new Date(Date.UTC(2026, 11, 3, 10, 20, 30)));
+  assert.ok(sentence.startsWith('$GPRMC,102030.00,A,'));
+  assert.ok(sentence.includes(',031226,,'), `Expected 3 Dec 2026 date field, got: ${sentence}`);
+  const [body, checksum] = sentence.slice(1).split('*');
+  let cs = 0;
+  for (let i = 0; i < body.length; i++) cs ^= body.charCodeAt(i);
+  assert.equal(checksum.trim(), cs.toString(16).toUpperCase().padStart(2, '0'));
 });

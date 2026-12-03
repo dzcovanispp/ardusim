@@ -37,8 +37,21 @@ class SimpleRateLimiter {
     prev.push(now);
     this.hits.set(ip, prev);
     if (this.hits.size > 2000) {
-      const firstKey = this.hits.keys().next().value;
-      if (firstKey) this.hits.delete(firstKey);
+      // Drop stale buckets first so an actively-throttled IP is not evicted by a
+      // burst of one-shot addresses from unrelated clients.
+      for (const [key, stamps] of this.hits) {
+        const live = stamps.filter((ts) => ts > cutoff);
+        if (live.length === 0) {
+          this.hits.delete(key);
+        } else if (live.length !== stamps.length) {
+          this.hits.set(key, live);
+        }
+      }
+      while (this.hits.size > 2000) {
+        const firstKey = this.hits.keys().next().value;
+        if (!firstKey) break;
+        this.hits.delete(firstKey);
+      }
     }
     return { allowed: true, retryAfterSec: 0 };
   }

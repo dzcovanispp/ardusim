@@ -495,14 +495,24 @@ export class PassiveCircuitSolver {
         const inNet = netlist.pinToNet.get(`${part.id}:IN`);
         const inp = touchNet(inNet);
         const inWired = inNet !== undefined && (netlist.netToPins.get(inNet)?.length ?? 0) > 1;
+        const activeLow = Boolean(part.props.activeLow);
         relays.push({
           partId: part.id,
           vcc,
           gnd,
           inp,
           inWired,
-          activeLow: Boolean(part.props.activeLow),
+          activeLow,
         });
+        // Relay modules bias the IN pin (pull-up for active-low boards, pull-down
+        // for active-high). Without it a floating MCU pin (INPUT / high-Z) reads
+        // 0 V and silently energizes an active-low relay.
+        if (inWired && vcc >= 0 && gnd >= 0) {
+          const biasNet = activeLow ? vcc : gnd;
+          if (inp >= 0 && biasNet >= 0 && inp !== biasNet) {
+            resistors.push({ a: inp, b: biasNet, ohms: 10_000 });
+          }
+        }
       } else if (part.type === 'battery-18650' || part.type === 'battery-lipo-3s') {
         const pos = touchNet(netlist.pinToNet.get(`${part.id}:+`));
         const neg = touchNet(netlist.pinToNet.get(`${part.id}:-`));
@@ -758,7 +768,13 @@ export class PassiveCircuitSolver {
         const d = diodes[dIdx];
         const vDiff = nodeV[d.a] - nodeV[d.b];
         let nextMode = 0;
-        if (vDiff > d.vf + 1e-3) {
+        // Hysteresis: an already-conducting diode keeps conducting while its
+        // junction stays at/above vf (a branch with 15 ohm rOn drops only
+        // microvolts at low current), so low-current LEDs stop chattering.
+        const turnOn = d.vf + 1e-3;
+        const holdOn = d.vf - 5e-3;
+        const threshold = diodeMode[dIdx] === 1 ? holdOn : turnOn;
+        if (vDiff > threshold) {
           nextMode = 1;
         } else if (d.zenerVz !== undefined && -vDiff > d.zenerVz + 1e-3) {
           nextMode = -1;

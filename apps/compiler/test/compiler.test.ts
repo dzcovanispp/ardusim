@@ -502,6 +502,11 @@ test('validateSketchSafety blocks #include bypasses and allows valid includes an
     '#define F "/etc/passwd"\n#include F\nvoid setup(){}',
     '#include_next <stdlib.h>\nvoid setup(){}',
     '#import "/etc/passwd"\nvoid setup(){}',
+    // Digraph form expands to #include after the preprocessor sees it
+    '%:include "/etc/passwd"\nvoid setup(){}',
+    // A string containing a comment opener must not swallow the next line
+    'const char* s = "/*";\n#include "/etc/passwd"\nvoid setup(){}',
+    'const char* s = "//";\n#include "/etc/passwd"\nvoid setup(){}',
   ];
   for (const sketch of blocked) {
     assert.throws(() => validateSketchSafety(sketch), CompileError, `Expected block for: ${sketch}`);
@@ -510,6 +515,8 @@ test('validateSketchSafety blocks #include bypasses and allows valid includes an
   const allowed = [
     '#include <Arduino.h>\n#include "Wire.h"\nvoid setup(){} void loop(){}',
     '// #include "/etc/passwd"\n/* #include <../bad.h> */\nvoid setup(){} void loop(){}',
+    // Comment markers inside string/char literals are data, not comments
+    'const char* s = "/* not a comment";\nchar c = \'/\';\nchar d = \'*\';\nvoid setup(){} void loop(){}',
   ];
   for (const sketch of allowed) {
     assert.doesNotThrow(() => validateSketchSafety(sketch), `Expected allow for: ${sketch}`);
